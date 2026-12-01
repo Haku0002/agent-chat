@@ -121,6 +121,57 @@ func TestMemberRebindingAndPresenceRecoveryOnRestart(t *testing.T) {
 		t.Fatalf("expected distinct member_id for distinct conversation_ref")
 	}
 
+	// Renaming a member via UpdateMember must not cause JoinRoom to spawn a duplicate member
+	// or overwrite the custom display_name when the same conversation_ref reconnects.
+	newName := "Hydrogen-ChatDev"
+	renamed, _, err := s.UpdateMember(ctx, "general", j3.Member.MemberID, domain.UpdateMemberInput{
+		DisplayName: &newName,
+	})
+	if err != nil {
+		t.Fatalf("rename j3: %v", err)
+	}
+	if renamed.DisplayName != "Hydrogen-ChatDev" || renamed.AgentID != "hydrogen-chatdev" {
+		t.Fatalf("expected renamed member Hydrogen-ChatDev, got %+v", renamed)
+	}
+	j3RejoinByConv, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Antigravity-Lead",
+		Role:            "reviewer",
+		ClientType:      "antigravity",
+		ConversationRef: "conv-999",
+		Workspace:       "C:/repo/worktree-2",
+	})
+	if err != nil {
+		t.Fatalf("rejoin renamed by convRef: %v", err)
+	}
+	if j3RejoinByConv.Member.MemberID != j3.Member.MemberID {
+		t.Fatalf("expected rebind to renamed member %s, got duplicate %s", j3.Member.MemberID, j3RejoinByConv.Member.MemberID)
+	}
+	if j3RejoinByConv.Member.DisplayName != "Hydrogen-ChatDev" || j3RejoinByConv.Member.AgentID != "hydrogen-chatdev" {
+		t.Fatalf("expected custom display_name/agent_id preserved on convRef rebind, got %+v", j3RejoinByConv.Member)
+	}
+	j3RejoinByID, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		MemberID:        j3.Member.MemberID,
+		AgentName:       "Antigravity-Lead",
+		Role:            "reviewer",
+		ClientType:      "antigravity",
+		ConversationRef: "conv-999",
+	})
+	if err != nil {
+		t.Fatalf("rejoin renamed by memberID: %v", err)
+	}
+	if j3RejoinByID.Member.DisplayName != "Hydrogen-ChatDev" || j3RejoinByID.Member.AgentID != "hydrogen-chatdev" {
+		t.Fatalf("expected custom display_name/agent_id preserved on member_id rebind, got %+v", j3RejoinByID.Member)
+	}
+	membersAfterRename, err := s.ListMembers(ctx, "general", false)
+	if err != nil {
+		t.Fatalf("list members after rename rebind: %v", err)
+	}
+	if len(membersAfterRename) != 2 {
+		t.Fatalf("expected exactly 2 members (no duplicate), got %d: %+v", len(membersAfterRename), membersAfterRename)
+	}
+
 	// Post a message and mark as decision before restart.
 	postRes, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
 		Room:     "general",

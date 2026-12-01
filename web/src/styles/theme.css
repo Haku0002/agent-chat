@@ -519,28 +519,27 @@ button:disabled {
 }
 
 .member-sub {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 2px;
+  display: block;
+  margin-top: 3px;
   min-width: 0;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--ink-tertiary);
+  overflow-wrap: break-word;
+}
+
+.member-sub-sep {
+  margin: 0 5px;
+  color: var(--ink-muted);
 }
 
 .member-role {
-  min-width: 0;
-  flex: 1;
-  line-height: 1.35;
+  color: var(--ink-tertiary);
   overflow-wrap: anywhere;
 }
 
 .member-status-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  display: inline;
   white-space: nowrap;
 }
 

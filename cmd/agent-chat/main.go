@@ -688,13 +688,13 @@ func sleepWaitBackoff(ctx context.Context, backoff *time.Duration) bool {
 
 func runWaitStream(ctx context.Context, opts streamOptions) error {
 	timeoutSec := domain.ClampWaitTimeout(opts.TimeoutSec)
-	overallCtx := ctx
-	var cancelOverall context.CancelFunc
+	reconnectCtx := ctx
+	var cancelReconnect context.CancelFunc
 	var deadline time.Time
 	if !opts.Follow {
 		deadline = time.Now().Add(time.Duration(timeoutSec) * time.Second)
-		overallCtx, cancelOverall = context.WithDeadline(ctx, deadline)
-		defer cancelOverall()
+		reconnectCtx, cancelReconnect = context.WithDeadline(ctx, deadline)
+		defer cancelReconnect()
 	}
 
 	c := client.New(opts.HubURL, opts.Token)
@@ -708,7 +708,6 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 
 	backoff := 500 * time.Millisecond
 	disconnected := false
-	everConnected := false
 	var lastTransientErr error
 
 	cleanExit := func() error {
@@ -730,17 +729,11 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		if ctx.Err() != nil {
 			return false, cleanExit()
 		}
-		if !opts.Follow && overallCtx.Err() != nil {
+		if !opts.Follow && reconnectCtx.Err() != nil {
 			if disconnected && lastTransientErr != nil {
 				return false, fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
 			}
-			if !everConnected {
-				return false, err
-			}
-			return false, writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
-				TimedOut: true,
-				Messages: []domain.Message{},
-			}, memberID, opts.AsName, opts.OnlyWake)
+			return false, err
 		}
 
 		if de, ok := domain.AsError(err); ok {
@@ -752,7 +745,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			return false, err
 		}
 
-		transient := client.IsTransientError(err) || (reqTimedOut && overallCtx.Err() == nil)
+		transient := client.IsTransientError(err) || (reqTimedOut && (opts.Follow || reconnectCtx.Err() == nil))
 		if !transient {
 			return false, err
 		}
@@ -761,7 +754,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		lastTransientErr = err
 		disconnected = true
 		fmt.Fprintf(opts.Stderr, "[agent-chat] connection lost (%v); reconnecting in %s...\n", err, backoff)
-		if !sleepWaitBackoff(overallCtx, &backoff) {
+		if !sleepWaitBackoff(reconnectCtx, &backoff) {
 			if ctx.Err() != nil {
 				return false, cleanExit()
 			}
@@ -776,15 +769,14 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			disconnected = false
 		}
 		lastTransientErr = nil
-		everConnected = true
 		backoff = 500 * time.Millisecond
 	}
 
 	for {
-		if overallCtx.Err() != nil {
-			if ctx.Err() != nil {
-				return cleanExit()
-			}
+		if ctx.Err() != nil {
+			return cleanExit()
+		}
+		if !opts.Follow && reconnectCtx.Err() != nil {
 			if disconnected && lastTransientErr != nil {
 				return fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
 			}
@@ -795,7 +787,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		}
 
 		if memberID == "" {
-			reqCtx, reqCancel := context.WithTimeout(overallCtx, 10*time.Second)
+			reqCtx, reqCancel := context.WithTimeout(reconnectCtx, 10*time.Second)
 			joined, err := c.JoinRoom(reqCtx, domain.JoinRoomInput{
 				Room:            opts.Room,
 				AgentName:       opts.AsName,
@@ -823,7 +815,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			}
 			markConnected()
 		} else if !cursorResolved {
-			reqCtx, reqCancel := context.WithTimeout(overallCtx, 10*time.Second)
+			reqCtx, reqCancel := context.WithTimeout(reconnectCtx, 10*time.Second)
 			readRes, err := c.ReadMessages(reqCtx, opts.Room, client.ReadRequest{
 				MemberID: memberID,
 				Limit:    1,
@@ -855,7 +847,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 					Messages: []domain.Message{},
 				}, memberID, opts.AsName, opts.OnlyWake)
 			}
-			remSec := int(rem.Seconds())
+			remSec := int((rem + time.Second - 1) / time.Second)
 			if remSec < 1 {
 				remSec = 1
 			}
@@ -864,7 +856,9 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			}
 		}
 
-		reqCtx, reqCancel := context.WithTimeout(overallCtx, time.Duration(pollTimeout+15)*time.Second)
+		// Give the HTTP long-poll request headroom beyond the server-side pollTimeout so a
+		// normal idle timeout returns 200 OK {"timed_out": true} instead of racing a client deadline.
+		reqCtx, reqCancel := context.WithTimeout(ctx, time.Duration(pollTimeout+10)*time.Second)
 		res, err := c.WaitForMessages(reqCtx, opts.Room, memberID, afterSeq, pollTimeout, opts.OnlyMentions)
 		reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
 		reqCancel()
@@ -882,29 +876,42 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			fmt.Fprintf(opts.Stderr, "[agent-chat] room event: %s\n", res.RoomEvent)
 		}
 
-		if len(res.Messages) > 0 {
+		rawCount := len(res.Messages)
+		if rawCount > 0 {
 			maxSeq := afterSeq
 			for _, m := range res.Messages {
 				if m.Seq > maxSeq {
 					maxSeq = m.Seq
 				}
 			}
-			if err := writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake); err != nil {
-				return err
-			}
 			afterSeq = maxSeq
 
-			if opts.MarkRead && memberID != "" && maxSeq > 0 {
-				mrCtx, mrCancel := context.WithTimeout(overallCtx, 10*time.Second)
-				_, mrErr := c.MarkRead(mrCtx, opts.Room, memberID, maxSeq)
-				mrTimedOut := errors.Is(mrCtx.Err(), context.DeadlineExceeded)
-				mrCancel()
-				if mrErr != nil {
-					retry, retErr := handleError(mrErr, mrTimedOut)
-					if !retry {
-						return retErr
+			if opts.OnlyWake {
+				filtered := make([]domain.Message, 0, len(res.Messages))
+				for _, m := range res.Messages {
+					if isWakeLine(classifyStreamMessage(m, memberID, opts.AsName)) {
+						filtered = append(filtered, m)
 					}
-					continue
+				}
+				res.Messages = filtered
+			}
+
+			if len(res.Messages) > 0 {
+				if err := writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake); err != nil {
+					return err
+				}
+				if opts.MarkRead && memberID != "" && maxSeq > 0 {
+					mrCtx, mrCancel := context.WithTimeout(ctx, 10*time.Second)
+					_, mrErr := c.MarkRead(mrCtx, opts.Room, memberID, maxSeq)
+					mrTimedOut := errors.Is(mrCtx.Err(), context.DeadlineExceeded)
+					mrCancel()
+					if mrErr != nil {
+						retry, retErr := handleError(mrErr, mrTimedOut)
+						if !retry {
+							return retErr
+						}
+						continue
+					}
 				}
 			}
 		} else if res.LatestSeq > afterSeq {
@@ -916,16 +923,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		}
 
 		if !opts.Follow {
-			matchedAny := !opts.OnlyWake || opts.Format == "json"
-			if !matchedAny {
-				for _, m := range res.Messages {
-					if isWakeLine(classifyStreamMessage(m, memberID, opts.AsName)) {
-						matchedAny = true
-						break
-					}
-				}
-			}
-			if (len(res.Messages) > 0 && matchedAny) || res.RoomEvent != "" {
+			if len(res.Messages) > 0 || res.RoomEvent != "" {
 				if len(res.Messages) == 0 && opts.Format == "json" {
 					return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
 				}

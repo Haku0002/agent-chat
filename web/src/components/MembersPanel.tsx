@@ -276,12 +276,12 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                         </div>
 
                         <div className="member-sub">
+                          <span className="member-status-wrap" title={`${m.status} · ${cursorSummary}`}>
+                            <span className={`member-status-label ${m.status}`}>{m.status}</span>
+                          </span>
+                          <span className="member-sub-sep" aria-hidden="true">·</span>
                           <span className="member-role" title={m.role || vis.label}>
                             {m.role || vis.label}
-                          </span>
-                          <span className="member-status-wrap" title={`${m.status} · ${cursorSummary}`}>
-                            <span aria-hidden="true">·</span>
-                            <span className={`member-status-label ${m.status}`}>{m.status}</span>
                           </span>
                         </div>
                       </div>

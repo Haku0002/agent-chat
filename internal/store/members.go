@@ -163,14 +163,26 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 
 		// Try rebinding existing non-removed member cleanly.
 		var existingID string
+		var preserveExistingName bool
 		if in.MemberID != "" {
 			_ = tx.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND member_id = ? AND removed = 0`, slug, in.MemberID).Scan(&existingID)
+			if existingID != "" && !in.IsHuman {
+				preserveExistingName = true
+			}
 		}
 		if existingID == "" && in.IsHuman {
 			_ = tx.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND is_human = 1 AND removed = 0 LIMIT 1`, slug).Scan(&existingID)
 		}
 		if existingID == "" && !in.IsHuman && convRef != "" {
 			_ = tx.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND agent_id = ? AND conversation_ref = ? AND removed = 0 LIMIT 1`, slug, agentID, convRef).Scan(&existingID)
+		}
+		if existingID == "" && !in.IsHuman && convRef != "" {
+			// Fallback: rebind the same conversation_ref even if renamed via update_member / Web UI,
+			// preserving the existing custom display_name and agent_id instead of duplicating the member.
+			_ = tx.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND is_human = 0 AND conversation_ref = ? AND removed = 0 ORDER BY last_seen_at DESC LIMIT 1`, slug, convRef).Scan(&existingID)
+			if existingID != "" {
+				preserveExistingName = true
+			}
 		}
 		if existingID == "" && !in.IsHuman && in.MCPSessionID != "" {
 			_ = tx.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND agent_id = ? AND mcp_session_id = ? AND removed = 0 LIMIT 1`, slug, agentID, in.MCPSessionID).Scan(&existingID)
@@ -184,10 +196,11 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 			memberID = existingID
 			reboundExistingUser = true
 			_ = tx.QueryRowContext(ctx, `SELECT last_read_seq FROM members WHERE member_id = ?`, memberID).Scan(&prevLastReadSeq)
+			keepName := boolToInt(preserveExistingName)
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE members
-				SET agent_id = ?,
-				    display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+				SET agent_id = CASE WHEN ? = 1 AND agent_id != '' THEN agent_id ELSE ? END,
+				    display_name = CASE WHEN ? = 1 AND display_name != '' THEN display_name WHEN ? != '' THEN ? ELSE display_name END,
 				    role = CASE WHEN ? != '' THEN ? ELSE role END,
 				    client_type = CASE WHEN ? != 'unknown' THEN ? ELSE client_type END,
 				    conversation_ref = CASE WHEN ? != '' THEN ? ELSE conversation_ref END,
@@ -196,7 +209,7 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 				    mcp_session_id = CASE WHEN ? != '' THEN ? ELSE mcp_session_id END,
 				    last_seen_at = ?
 				WHERE member_id = ?
-			`, agentID, displayName, displayName, role, role, clientType, clientType, convRef, convRef, workspace, workspace, in.MCPSessionID, in.MCPSessionID, now, memberID); err != nil {
+			`, keepName, agentID, keepName, displayName, displayName, role, role, clientType, clientType, convRef, convRef, workspace, workspace, in.MCPSessionID, in.MCPSessionID, now, memberID); err != nil {
 				return fmt.Errorf("rebind member: %w", err)
 			}
 		} else {

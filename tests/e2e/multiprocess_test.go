@@ -1388,6 +1388,117 @@ func TestClientTransientErrorsAndListenResetDBRecovery(t *testing.T) {
 	}
 }
 
+func TestCLIWaitIdleTimeoutWithMemberIDAndOnlyWake(t *testing.T) {
+	binPath := buildBinary(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	dbPath := filepath.Join(t.TempDir(), "wait-idle.db")
+	hubCmd, hubURL := startHubProcess(t, binPath, addr, dbPath)
+	defer stopProcess(hubCmd)
+
+	apiCli := client.New(hubURL, "")
+	joined, err := apiCli.JoinRoom(context.Background(), domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "TargetBot",
+		Role:            "tester",
+		ClientType:      "cli",
+		ConversationRef: "conv-wait-idle-1",
+	})
+	if err != nil {
+		t.Fatalf("join TargetBot: %v", err)
+	}
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Seed #1").CombinedOutput(); err != nil {
+		t.Fatalf("seed send failed: %v\n%s", err, string(out))
+	}
+
+	// 1. Regression check (#38/#39): `wait --member-id --after-seq --timeout 2` with no new messages
+	// must exit 0 with timed_out=true and intact latest_seq/room_state (not context deadline exceeded).
+	out1, err := exec.Command(binPath,
+		"wait",
+		"--hub", hubURL,
+		"--room", "general",
+		"--member-id", joined.Member.MemberID,
+		"--after-seq", "1",
+		"--timeout", "2",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("wait --member-id idle timeout failed (expected exit 0): %v\n%s", err, string(out1))
+	}
+	var res1 domain.WaitForMessagesResult
+	if err := json.Unmarshal(out1, &res1); err != nil {
+		t.Fatalf("unmarshal wait --member-id timeout JSON: %v\n%s", err, string(out1))
+	}
+	if !res1.TimedOut || len(res1.Messages) != 0 || res1.LatestSeq != 1 || res1.RoomState.Room != "general" {
+		t.Fatalf("unexpected wait --member-id timeout result: %+v", res1)
+	}
+
+	// 2. Single-shot `wait --as --after-seq --timeout 2` must also return clean timed_out=true.
+	out2, err := exec.Command(binPath,
+		"wait",
+		"--hub", hubURL,
+		"--room", "general",
+		"--as", "IdleAsBot",
+		"--after-seq", "1",
+		"--timeout", "2",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("wait --as idle timeout failed: %v\n%s", err, string(out2))
+	}
+	var res2 domain.WaitForMessagesResult
+	if err := json.Unmarshal(out2, &res2); err != nil || !res2.TimedOut || res2.LatestSeq != 1 {
+		t.Fatalf("unexpected wait --as timeout result: res=%+v err=%v raw=%s", res2, err, string(out2))
+	}
+
+	// 3. Single-shot `wait --only-wake` (default JSON format) skips non-wake agent chatter and wakes on @TargetBot.
+	wakeCmd := exec.Command(binPath,
+		"wait",
+		"--hub", hubURL,
+		"--room", "general",
+		"--member-id", joined.Member.MemberID,
+		"--as", "TargetBot",
+		"--after-seq", "1",
+		"--only-wake",
+		"--timeout", "5",
+	)
+	var wakeOut bytes.Buffer
+	wakeCmd.Stdout = &wakeOut
+	wakeCmd.Stderr = &wakeOut
+	if err := wakeCmd.Start(); err != nil {
+		t.Fatalf("start wait --only-wake: %v", err)
+	}
+	waitForMemberStatus(t, binPath, hubURL, "general", "TargetBot", domain.StatusListening)
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--as", "PeerBot", "--content", "Unrelated peer chatter").CombinedOutput(); err != nil {
+		t.Fatalf("send chatter failed: %v\n%s", err, string(out))
+	}
+	time.Sleep(150 * time.Millisecond)
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--as", "PeerBot", "--content", "Wake up @TargetBot").CombinedOutput(); err != nil {
+		t.Fatalf("send mention failed: %v\n%s", err, string(out))
+	}
+	if err := wakeCmd.Wait(); err != nil {
+		t.Fatalf("wait --only-wake failed: %v\n%s", err, wakeOut.String())
+	}
+	var resWake domain.WaitForMessagesResult
+	if err := json.Unmarshal(wakeOut.Bytes(), &resWake); err != nil {
+		t.Fatalf("unmarshal wait --only-wake JSON: %v\n%s", err, wakeOut.String())
+	}
+	if resWake.TimedOut || len(resWake.Messages) != 1 || resWake.Messages[0].Content != "Wake up @TargetBot" {
+		t.Fatalf("expected wait --only-wake to skip chatter and return only @TargetBot, got %+v", resWake)
+	}
+
+	// 4. Unreachable Hub must still fail non-zero rather than faking timed_out=true.
+	deadAddr := fmt.Sprintf("http://127.0.0.1:%d", freePort(t))
+	outDead, err := exec.Command(binPath,
+		"wait",
+		"--hub", deadAddr,
+		"--room", "general",
+		"--member-id", joined.Member.MemberID,
+		"--after-seq", "1",
+		"--timeout", "1",
+	).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected unreachable hub wait to fail non-zero, got exit 0:\n%s", string(outDead))
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }
