@@ -31,6 +31,7 @@ func NewRouter(svc *hub.Service, mcp *mcpserver.Server, meta ServerMeta, sec Sec
 	mux.HandleFunc("PATCH /api/v1/rooms/{slug}/members/{member_id}", h.UpdateMember)
 	mux.HandleFunc("DELETE /api/v1/rooms/{slug}/members/{member_id}", h.RemoveMember)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/members/{member_id}/status", h.SetMemberStatus)
+	mux.HandleFunc("POST /api/v1/rooms/{slug}/members/{member_id}/heartbeat", h.HeartbeatMember)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/members/{member_id}/leave", h.LeaveMember)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/members/{member_id}/read", h.MarkMemberRead)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/typing", h.SetTyping)

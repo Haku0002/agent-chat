@@ -801,11 +801,16 @@ func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters, activeSessi
 	now := time.Now().UTC()
 	idleCutoff := now.Add(-idleAfter)
 	offlineCutoff := now.Add(-offlineAfter)
-	workingTimeout := offlineAfter * 3
-	if workingTimeout < 15*time.Minute {
-		workingTimeout = 15 * time.Minute
+	sessionWorkingTimeout := offlineAfter * 3
+	if sessionWorkingTimeout < 15*time.Minute {
+		sessionWorkingTimeout = 15 * time.Minute
 	}
-	workingCutoff := now.Add(-workingTimeout)
+	sessionWorkingCutoff := now.Add(-sessionWorkingTimeout)
+	noSessionWorkingTimeout := offlineAfter / 2
+	if idleAfter*3 > noSessionWorkingTimeout {
+		noSessionWorkingTimeout = idleAfter * 3
+	}
+	noSessionWorkingCutoff := now.Add(-noSessionWorkingTimeout)
 
 	s.writeMu.Lock()
 	var changed []domain.Member
@@ -839,12 +844,12 @@ func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters, activeSessi
 			switch m.Status {
 			case domain.StatusWorking:
 				if sessionAlive {
-					if m.LastSeenAt.Before(workingCutoff) {
+					if m.LastSeenAt.Before(sessionWorkingCutoff) {
 						next = domain.StatusIdle
 					}
 				} else if m.LastSeenAt.Before(offlineCutoff) {
 					next = domain.StatusOffline
-				} else if m.LastSeenAt.Before(workingCutoff) || m.LastSeenAt.Before(idleCutoff) {
+				} else if m.LastSeenAt.Before(noSessionWorkingCutoff) {
 					next = domain.StatusIdle
 				}
 			case domain.StatusOnline, domain.StatusThinking, domain.StatusListening:

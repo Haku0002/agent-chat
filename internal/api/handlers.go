@@ -256,6 +256,23 @@ func (h *Handlers) SetMemberStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"member": m})
 }
 
+func (h *Handlers) HeartbeatMember(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	memberID := r.PathValue("member_id")
+	sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	var in struct {
+		MCPSessionID string `json:"mcp_session_id"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &in)
+	}
+	if sid == "" {
+		sid = strings.TrimSpace(in.MCPSessionID)
+	}
+	h.svc.TouchMember(r.Context(), slug, memberID, sid)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (h *Handlers) SetTyping(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	var in struct {

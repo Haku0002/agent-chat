@@ -623,6 +623,9 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		if err != nil {
 			return wrapDomainErr(err), nil
 		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+		}
 		return toolJSONResult(res, false), nil
 
 	case "wait_for_messages":
@@ -638,6 +641,9 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		}
 		if p.AfterSeq == nil {
 			return wrapDomainErr(domain.NewError(domain.ErrInvalidArgument, "after_seq is required", "Pass the latest seq you have already read (or 0).")), nil
+		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
 		}
 		res, err := s.svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
 			Room:         p.Room,
@@ -684,6 +690,9 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		m, err := s.svc.MarkRead(ctx, p.Room, p.MemberID, *p.LastReadSeq)
 		if err != nil {
 			return wrapDomainErr(err), nil
+		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
 		}
 		return toolJSONResult(map[string]any{"ok": true, "member_id": m.MemberID, "last_read_seq": m.LastReadSeq}, false), nil
 

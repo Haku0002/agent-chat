@@ -373,12 +373,15 @@ func (s *Store) bootstrap(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Reset ephemeral live statuses of AI members from previous runs while preserving bindings.
+	// Reset ephemeral live statuses of AI members from previous runs while preserving bindings:
+	// recently active members enter 'idle' (away/reconnecting) rather than flashing 'offline' on Hub restarts.
+	recentCutoff := formatTime(time.Now().UTC().Add(-20 * time.Minute))
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE members
-		SET status = 'offline', mcp_session_id = ''
+		SET status = CASE WHEN last_seen_at >= ? THEN 'idle' ELSE 'offline' END,
+		    mcp_session_id = ''
 		WHERE is_human = 0 AND removed = 0 AND status != 'offline'
-	`); err != nil {
+	`, recentCutoff); err != nil {
 		return fmt.Errorf("reset ephemeral presence: %w", err)
 	}
 

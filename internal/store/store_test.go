@@ -202,8 +202,8 @@ func TestMemberRebindingAndPresenceRecoveryOnRestart(t *testing.T) {
 		t.Fatalf("expected 2 persisted members, got %d", len(members))
 	}
 	for _, m := range members {
-		if m.Status != domain.StatusOffline {
-			t.Fatalf("expected AI member %s to reset to offline after restart, got %s", m.MemberID, m.Status)
+		if m.Status != domain.StatusIdle {
+			t.Fatalf("expected recently active AI member %s to gracefully enter idle after restart, got %s", m.MemberID, m.Status)
 		}
 		if m.ConversationRef == "" || m.Workspace == "" {
 			t.Fatalf("expected bindings preserved after restart, got %+v", m)
@@ -727,8 +727,10 @@ CREATE TABLE messages (
 	if err != nil {
 		t.Fatalf("reap with live session: %v", err)
 	}
-	if len(reaped) != 0 {
-		t.Fatalf("expected active session working member not to be reaped, got %+v", reaped)
+	for _, r := range reaped {
+		if r.MemberID == jLive.Member.MemberID {
+			t.Fatalf("expected active session working member not to be reaped, got %+v", r)
+		}
 	}
 
 	// Once MCP session closes (not in activeSessions), stale member reaps to offline after offlineAfter.

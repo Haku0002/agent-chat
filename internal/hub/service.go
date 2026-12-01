@@ -76,8 +76,8 @@ func NewService(st *store.Store, opts ...Option) *Service {
 		broker:       NewEventBroker(),
 		waiterCounts: make(map[string]int),
 		typing:       make(map[string]map[string]domain.TypingEvent),
-		idleAfter:    90 * time.Second,
-		offlineAfter: 5 * time.Minute,
+		idleAfter:    3 * time.Minute,
+		offlineAfter: 20 * time.Minute,
 	}
 	for _, o := range opts {
 		o(svc)
@@ -577,15 +577,20 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 		}
 	}
 
+	wokeWithMessages := false
 	defer func() {
 		if s.leaveWait(member.MemberID) == 0 {
-			setIdle := func() {
+			nextStatus := domain.StatusIdle
+			if wokeWithMessages && ctx.Err() == nil {
+				nextStatus = domain.StatusWorking
+			}
+			transition := func() {
 				if s.isWaiting(member.MemberID) {
 					return
 				}
 				cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				if updated, changed, err := s.store.SetMemberStatus(cleanCtx, slug, member.MemberID, domain.StatusIdle, domain.StatusListening); err == nil && changed {
+				if updated, changed, err := s.store.SetMemberStatus(cleanCtx, slug, member.MemberID, nextStatus, domain.StatusListening); err == nil && changed {
 					s.emit("member.updated", slug, updated)
 					if r, err := s.store.GetRoom(cleanCtx, slug); err == nil {
 						s.emit("room.updated", slug, r)
@@ -593,10 +598,10 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 				}
 			}
 			if ctx.Err() != nil {
-				setIdle()
+				transition()
 			} else {
-				// Debounce idle transition so fast timeout/poll loops don't flap listening -> idle -> listening.
-				time.AfterFunc(250*time.Millisecond, setIdle)
+				// Debounce transition so fast timeout/poll loops don't flap listening -> idle/working -> listening.
+				time.AfterFunc(250*time.Millisecond, transition)
 			}
 		}
 	}()
@@ -657,6 +662,7 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 				return domain.WaitForMessagesResult{}, err
 			}
 			if len(msgs) > 0 {
+				wokeWithMessages = true
 				s.advanceDeliveredOnWait(ctx, slug, &member, in.AfterSeq, msgs)
 				return domain.WaitForMessagesResult{
 					TimedOut:  false,

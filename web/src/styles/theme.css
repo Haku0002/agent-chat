@@ -24,7 +24,7 @@
   --signal-listening: #10b981;
   --signal-thinking: #f59e0b;
   --signal-online: #38bdf8;
-  --signal-idle: #64748b;
+  --signal-idle: #eab308;
   --signal-offline: #3f4756;
 
   --signal-decision: #f59e0b;
@@ -66,7 +66,7 @@
   --signal-listening: #059669;
   --signal-thinking: #d97706;
   --signal-online: #0284c7;
-  --signal-idle: #64748b;
+  --signal-idle: #d97706;
   --signal-offline: #cbd5e1;
 
   --signal-decision: #b45309;
@@ -552,6 +552,7 @@ button:disabled {
 .member-status-label.working { color: var(--signal-accent); }
 .member-status-label.thinking { color: var(--signal-thinking); }
 .member-status-label.online { color: var(--signal-online); }
+.member-status-label.idle { color: var(--signal-idle); }
 
 .member-bindings {
   margin-top: 6px;

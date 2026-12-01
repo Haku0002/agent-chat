@@ -113,6 +113,7 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 
 		subMu          sync.Mutex
 		subscribedURIs = make(map[string]bool)
+		boundMembers   = make(map[string][2]string) // memberID -> [room, memberID]
 
 		reinitMu sync.Mutex
 
@@ -233,6 +234,42 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 		}()
 	}
 
+	rebindAllMembers := func(sid string) {
+		subMu.Lock()
+		pairs := make([][2]string, 0, len(boundMembers))
+		for _, pair := range boundMembers {
+			pairs = append(pairs, pair)
+		}
+		subMu.Unlock()
+		if len(pairs) == 0 || sid == "" {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, pair := range pairs {
+				if bridgeCtx.Err() != nil {
+					return
+				}
+				hbCtx, hbCancel := context.WithTimeout(bridgeCtx, 3*time.Second)
+				endpoint := fmt.Sprintf("%s/api/v1/rooms/%s/members/%s/heartbeat", hubURL, pair[0], pair[1])
+				req, err := http.NewRequestWithContext(hbCtx, http.MethodPost, endpoint, bytes.NewReader([]byte(`{}`)))
+				if err == nil {
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set(mcpserver.SessionHeader, sid)
+					if cfg.Token != "" {
+						req.Header.Set("Authorization", "Bearer "+cfg.Token)
+					}
+					if resp, err := httpClient.Do(req); err == nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+				}
+				hbCancel()
+			}
+		}()
+	}
+
 	adoptSession := func(newSID string, replaySubs bool) {
 		if newSID == "" {
 			return
@@ -247,6 +284,7 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 			startSSE(newSID)
 			if replaySubs {
 				resubscribeAll(newSID)
+				rebindAllMembers(newSID)
 			}
 			if prevSID != "" && hasInit {
 				// Notify connected MCP clients to refresh tool schemas after a Hub restart.
@@ -419,6 +457,26 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 			}
 		}
 
+		// Track bound (room, member_id) pairs so Hub restarts automatically rebind mcp_session_id.
+		if rpcReq.Method == "tools/call" {
+			var tc struct {
+				Name      string `json:"name"`
+				Arguments struct {
+					Room     string `json:"room"`
+					MemberID string `json:"member_id"`
+				} `json:"arguments"`
+			}
+			if err := json.Unmarshal(rpcReq.Params, &tc); err == nil && tc.Arguments.Room != "" && tc.Arguments.MemberID != "" {
+				subMu.Lock()
+				if tc.Name == "leave_room" {
+					delete(boundMembers, tc.Arguments.MemberID)
+				} else {
+					boundMembers[tc.Arguments.MemberID] = [2]string{tc.Arguments.Room, tc.Arguments.MemberID}
+				}
+				subMu.Unlock()
+			}
+		}
+
 		// Track resource subscriptions so they survive Hub restarts.
 		if rpcReq.Method == "resources/subscribe" || rpcReq.Method == "resources/unsubscribe" {
 			var params struct {
@@ -526,6 +584,30 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 			b, _ := json.Marshal(errResp)
 			_ = writeLine(b)
 			return
+		}
+		if rpcReq.Method == "tools/call" {
+			var respWrap struct {
+				Result struct {
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+					IsError bool `json:"isError"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(body, &respWrap); err == nil && !respWrap.Result.IsError && len(respWrap.Result.Content) > 0 {
+				var joined struct {
+					Member struct {
+						MemberID string `json:"member_id"`
+						RoomSlug string `json:"room_slug"`
+					} `json:"member"`
+				}
+				if err := json.Unmarshal([]byte(respWrap.Result.Content[0].Text), &joined); err == nil &&
+					joined.Member.MemberID != "" && joined.Member.RoomSlug != "" {
+					subMu.Lock()
+					boundMembers[joined.Member.MemberID] = [2]string{joined.Member.RoomSlug, joined.Member.MemberID}
+					subMu.Unlock()
+				}
+			}
 		}
 		_ = writeLine(body)
 	}

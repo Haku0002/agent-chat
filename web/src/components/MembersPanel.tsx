@@ -17,6 +17,15 @@ import {
   getClientVisual,
 } from "../types/domain";
 
+const STATUS_LABELS: Record<Member["status"], string> = {
+  listening: "监听中",
+  working: "工作中",
+  thinking: "思考中",
+  online: "在线",
+  idle: "离开",
+  offline: "离线",
+};
+
 interface MembersPanelProps {
   roomSlug: string;
   members: Member[];
@@ -276,8 +285,8 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                         </div>
 
                         <div className="member-sub">
-                          <span className="member-status-wrap" title={`${m.status} · ${cursorSummary}`}>
-                            <span className={`member-status-label ${m.status}`}>{m.status}</span>
+                          <span className="member-status-wrap" title={`${STATUS_LABELS[m.status] ?? m.status} (${m.status}) · ${cursorSummary}`}>
+                            <span className={`member-status-label ${m.status}`}>{STATUS_LABELS[m.status] ?? m.status}</span>
                           </span>
                           <span className="member-sub-sep" aria-hidden="true">·</span>
                           <span className="member-role" title={m.role || vis.label}>
