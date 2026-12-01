@@ -133,6 +133,10 @@ func ValidateMaxAutoTurns(v int) error {
 }
 
 func ValidateContent(content string, kind MessageKind) (string, error) {
+	return ValidateContentWithAttachments(content, kind, false)
+}
+
+func ValidateContentWithAttachments(content string, kind MessageKind, hasAttachments bool) (string, error) {
 	trimmed := strings.TrimSpace(content)
 	if kind == KindPass {
 		if trimmed == "" {
@@ -143,13 +147,156 @@ func ValidateContent(content string, kind MessageKind) (string, error) {
 		}
 		return trimmed, nil
 	}
-	if trimmed == "" {
+	if trimmed == "" && !hasAttachments {
 		return "", NewError(ErrInvalidArgument, "message content must not be empty", "")
 	}
 	if utf8.RuneCountInString(trimmed) > MaxContentLength {
 		return "", NewError(ErrInvalidArgument, "message content exceeds 32000 characters", "")
 	}
 	return trimmed, nil
+}
+
+var unsafeFilenameRegexp = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
+
+// SanitizeAttachmentName returns a safe single-segment display/storage filename.
+func SanitizeAttachmentName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = unsafeFilenameRegexp.ReplaceAllString(s, "_")
+	s = strings.Trim(s, " .")
+	if s == "" || s == "." || s == ".." {
+		return "attachment"
+	}
+	runes := []rune(s)
+	if len(runes) > 120 {
+		s = string(runes[:120])
+	}
+	return s
+}
+
+// ClassifyAttachment determines the display category, normalized MIME type, and whether
+// the browser may render the asset inline safely (active HTML/SVG/JS formats are forced download).
+func ClassifyAttachment(filename, rawMIME string) (kind string, contentType string, inlineSafe bool) {
+	ext := ""
+	if dot := strings.LastIndex(filename, "."); dot >= 0 && dot < len(filename)-1 {
+		ext = strings.ToLower(filename[dot:])
+	}
+	ct := strings.ToLower(strings.TrimSpace(rawMIME))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+
+	// Active web formats must never execute inline on the Hub origin.
+	switch ext {
+	case ".html", ".htm", ".xhtml", ".svg", ".svgz", ".js", ".mjs", ".cjs":
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		return "text", ct, false
+	}
+	if ct == "text/html" || ct == "application/xhtml+xml" || ct == "image/svg+xml" || ct == "application/javascript" || ct == "text/javascript" {
+		return "text", ct, false
+	}
+
+	extMIME := map[string]string{
+		".png":   "image/png",
+		".jpg":   "image/jpeg",
+		".jpeg":  "image/jpeg",
+		".webp":  "image/webp",
+		".gif":   "image/gif",
+		".bmp":   "image/bmp",
+		".avif":  "image/avif",
+		".ico":   "image/x-icon",
+		".mp4":   "video/mp4",
+		".webm":  "video/webm",
+		".mov":   "video/quicktime",
+		".mkv":   "video/x-matroska",
+		".ogv":   "video/ogg",
+		".mp3":   "audio/mpeg",
+		".wav":   "audio/wav",
+		".ogg":   "audio/ogg",
+		".flac":  "audio/flac",
+		".m4a":   "audio/mp4",
+		".aac":   "audio/aac",
+		".opus":  "audio/opus",
+		".pdf":   "application/pdf",
+		".txt":   "text/plain; charset=utf-8",
+		".md":    "text/markdown; charset=utf-8",
+		".log":   "text/plain; charset=utf-8",
+		".json":  "application/json; charset=utf-8",
+		".yaml":  "text/yaml; charset=utf-8",
+		".yml":   "text/yaml; charset=utf-8",
+		".toml":  "text/plain; charset=utf-8",
+		".csv":   "text/csv; charset=utf-8",
+		".tsv":   "text/tab-separated-values; charset=utf-8",
+		".diff":  "text/plain; charset=utf-8",
+		".patch": "text/plain; charset=utf-8",
+		".py":    "text/plain; charset=utf-8",
+		".go":    "text/plain; charset=utf-8",
+		".ts":    "text/plain; charset=utf-8",
+		".tsx":   "text/plain; charset=utf-8",
+		".cc":    "text/plain; charset=utf-8",
+		".cpp":   "text/plain; charset=utf-8",
+		".c":     "text/plain; charset=utf-8",
+		".h":     "text/plain; charset=utf-8",
+		".hpp":   "text/plain; charset=utf-8",
+		".rs":    "text/plain; charset=utf-8",
+		".ps1":   "text/plain; charset=utf-8",
+		".sh":    "text/plain; charset=utf-8",
+		".sql":   "text/plain; charset=utf-8",
+		".ini":   "text/plain; charset=utf-8",
+		".cfg":   "text/plain; charset=utf-8",
+		".xml":   "text/plain; charset=utf-8",
+		".zip":   "application/zip",
+		".tar":   "application/x-tar",
+		".gz":    "application/gzip",
+		".tgz":   "application/gzip",
+		".7z":    "application/x-7z-compressed",
+		".rar":   "application/vnd.rar",
+		".xz":    "application/x-xz",
+		".exr":   "image/x-exr",
+		".hdr":   "image/vnd.radiance",
+		".blend": "application/x-blender",
+	}
+
+	if mapped, ok := extMIME[ext]; ok {
+		ct = mapped
+	} else if ct == "" {
+		ct = "application/octet-stream"
+	}
+
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".ico":
+		return "image", ct, true
+	case ".mp4", ".webm", ".mov", ".mkv", ".ogv":
+		return "video", ct, true
+	case ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus":
+		return "audio", ct, true
+	case ".pdf":
+		return "pdf", ct, true
+	case ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".xz":
+		return "archive", ct, false
+	case ".txt", ".md", ".log", ".json", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".diff", ".patch",
+		".py", ".go", ".ts", ".tsx", ".cc", ".cpp", ".c", ".h", ".hpp", ".rs", ".ps1", ".sh", ".sql", ".ini", ".cfg", ".xml":
+		return "text", ct, true
+	}
+
+	switch {
+	case strings.HasPrefix(ct, "image/") && ct != "image/x-exr" && ct != "image/vnd.radiance":
+		return "image", ct, true
+	case strings.HasPrefix(ct, "video/"):
+		return "video", ct, true
+	case strings.HasPrefix(ct, "audio/"):
+		return "audio", ct, true
+	case ct == "application/pdf":
+		return "pdf", ct, true
+	case strings.HasPrefix(ct, "text/") || ct == "application/json":
+		return "text", "text/plain; charset=utf-8", true
+	default:
+		return "file", ct, false
+	}
 }
 
 func ClampReadLimit(limit int) int {

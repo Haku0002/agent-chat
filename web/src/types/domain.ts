@@ -53,6 +53,25 @@ export interface Member {
   last_seen_at: string;
 }
 
+export interface Attachment {
+  id: string;
+  room_slug: string;
+  name: string;
+  content_type: string;
+  size: number;
+  kind: "image" | "video" | "audio" | "pdf" | "text" | "archive" | "file" | string;
+  url: string;
+  local_path?: string;
+  created_at: string;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export interface Message {
   id: number;
   room_slug: string;
@@ -67,6 +86,7 @@ export interface Message {
   is_decision: boolean;
   commit_sha?: string;
   review_status?: ReviewStatus;
+  attachments?: Attachment[];
   created_at: string;
 }
 

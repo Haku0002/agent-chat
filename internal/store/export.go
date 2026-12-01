@@ -131,8 +131,17 @@ func (s *Store) ExportRoomMarkdown(ctx context.Context, slug string) (string, er
 			replyStr = fmt.Sprintf(" _(reply to #%d)_", *m.ReplyToSeq)
 		}
 
-		fmt.Fprintf(&b, "### #%d · %s%s · %s%s\n\n%s\n\n---\n\n",
+		fmt.Fprintf(&b, "### #%d · %s%s · %s%s\n\n%s\n",
 			m.Seq, m.AuthorName, badgeStr, ts, replyStr, m.Content)
+		if len(m.Attachments) > 0 {
+			if strings.TrimSpace(m.Content) != "" {
+				b.WriteString("\n")
+			}
+			for _, att := range m.Attachments {
+				fmt.Fprintf(&b, "- Attachment: `%s` (%s, %d bytes) — `%s`\n", att.Name, att.Kind, att.Size, att.LocalPath)
+			}
+		}
+		b.WriteString("\n---\n\n")
 	}
 
 	return b.String(), nil

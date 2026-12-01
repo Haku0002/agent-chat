@@ -200,6 +200,19 @@ type Member struct {
 	LastSeenAt       time.Time    `json:"last_seen_at"`
 }
 
+// Attachment represents an uploaded file or multimedia asset attached to a room message.
+type Attachment struct {
+	ID          string    `json:"id"`
+	RoomSlug    string    `json:"room_slug"`
+	Name        string    `json:"name"`
+	ContentType string    `json:"content_type"`
+	Size        int64     `json:"size"`
+	Kind        string    `json:"kind"` // image, video, audio, pdf, text, archive, file
+	URL         string    `json:"url"`
+	LocalPath   string    `json:"local_path,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // Message is an immutable, strictly sequenced room message.
 type Message struct {
 	ID            int64        `json:"id"`
@@ -215,6 +228,7 @@ type Message struct {
 	IsDecision    bool         `json:"is_decision"`
 	CommitSHA     string       `json:"commit_sha,omitempty"`
 	ReviewStatus  ReviewStatus `json:"review_status,omitempty"`
+	Attachments   []Attachment `json:"attachments,omitempty"`
 	CreatedAt     time.Time    `json:"created_at"`
 }
 
@@ -340,6 +354,7 @@ type PostMessageInput struct {
 	Mentions        []string     `json:"mentions,omitempty"`
 	CommitSHA       string       `json:"commit_sha,omitempty"`
 	ReviewStatus    ReviewStatus `json:"review_status,omitempty"`
+	AttachmentIDs   []string     `json:"attachment_ids,omitempty"`
 	ExpectedLastSeq *int64       `json:"expected_last_seq,omitempty"`
 	AbortIfStale    bool         `json:"abort_if_stale,omitempty"`
 	AbortIfHuman    bool         `json:"abort_if_human,omitempty"`
@@ -396,11 +411,13 @@ const (
 	MaxReadLimit          = 200
 	DefaultJoinContext    = 20
 	MaxJoinContext        = 100
-	DefaultWaitTimeoutSec = 30
-	MinWaitTimeoutSec     = 1
-	MaxWaitTimeoutSec     = 120
-	MaxContentLength      = 32000
-	DefaultRoomSlug       = "general"
+	DefaultWaitTimeoutSec    = 30
+	MinWaitTimeoutSec        = 1
+	MaxWaitTimeoutSec        = 120
+	MaxContentLength         = 32000
+	MaxAttachmentSizeBytes   = 64 << 20 // 64 MiB per uploaded file
+	MaxAttachmentsPerMessage = 10
+	DefaultRoomSlug          = "general"
 )
 
 const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (3) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (4) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (5) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."

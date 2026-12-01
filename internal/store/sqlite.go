@@ -82,9 +82,10 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_to_seq    INTEGER NULL,
     mentions_json   TEXT NOT NULL DEFAULT '[]',
     is_decision     INTEGER NOT NULL DEFAULT 0 CHECK (is_decision IN (0, 1)),
-    commit_sha      TEXT NOT NULL DEFAULT '',
-    review_status   TEXT NOT NULL DEFAULT '',
-    created_at      TEXT NOT NULL,
+    commit_sha       TEXT NOT NULL DEFAULT '',
+    review_status    TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    created_at       TEXT NOT NULL,
     UNIQUE(room_slug, seq)
 );
 
@@ -92,6 +93,20 @@ CREATE INDEX IF NOT EXISTS idx_messages_room_seq
     ON messages(room_slug, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_room_decision
     ON messages(room_slug, is_decision) WHERE is_decision = 1;
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id           TEXT PRIMARY KEY,
+    room_slug    TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size         INTEGER NOT NULL CHECK (size >= 0),
+    kind         TEXT NOT NULL,
+    local_path   TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_room
+    ON attachments(room_slug, created_at);
 `
 
 func tableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
@@ -133,6 +148,11 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 	if !existing["review_status"] {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN review_status TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add review_status column: %w", err)
+		}
+	}
+	if !existing["attachments_json"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
+			return fmt.Errorf("add attachments_json column: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_commit ON messages(commit_sha) WHERE commit_sha != ''`); err != nil {

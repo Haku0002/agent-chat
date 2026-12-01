@@ -217,6 +217,7 @@ func AllTools() []ToolDefinition {
 					"mentions":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit member names/IDs or 'all' (also parsed from @mentions in content)."},
 					"commit_sha":        map[string]any{"type": "string", "description": "Optional Git commit SHA (4-64 hex chars) linked to this delivery/review."},
 					"review_status":     map[string]any{"type": "string", "enum": []string{"pending", "approved", "changes_requested", "blocked"}, "description": "Optional review outcome tag."},
+					"attachment_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional uploaded attachment IDs (from POST /api/v1/rooms/{slug}/attachments)."},
 					"expected_last_seq": map[string]any{"type": "integer", "minimum": 0, "description": "Last seq you observed before composing; returns missed_messages if room advanced."},
 					"abort_if_stale":    map[string]any{"type": "boolean", "description": "When true and current_seq > expected_last_seq, abort posting and return missed_messages."},
 					"abort_if_human":    map[string]any{"type": "boolean", "description": "Gentle guard: abort ONLY if a human participant posted after expected_last_seq (allows peer AI messages through while still returning missed_messages)."},
@@ -600,6 +601,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			Mentions        []string `json:"mentions"`
 			CommitSHA       string   `json:"commit_sha"`
 			ReviewStatus    string   `json:"review_status"`
+			AttachmentIDs   []string `json:"attachment_ids"`
 			ExpectedLastSeq *int64   `json:"expected_last_seq"`
 			AbortIfStale    bool     `json:"abort_if_stale"`
 			AbortIfHuman    bool     `json:"abort_if_human"`
@@ -616,6 +618,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			Mentions:        p.Mentions,
 			CommitSHA:       p.CommitSHA,
 			ReviewStatus:    domain.ReviewStatus(p.ReviewStatus),
+			AttachmentIDs:   p.AttachmentIDs,
 			ExpectedLastSeq: p.ExpectedLastSeq,
 			AbortIfStale:    p.AbortIfStale,
 			AbortIfHuman:    p.AbortIfHuman,

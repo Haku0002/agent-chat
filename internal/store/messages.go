@@ -14,19 +14,20 @@ import (
 
 const messageSelectCols = `
 	id, room_slug, seq, member_id, author_name, author_is_human,
-	kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, created_at
+	kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, attachments_json, created_at
 `
 
 func scanMessage(sc scanner) (domain.Message, error) {
 	var (
-		m             domain.Message
-		authorIsHuman int
-		kind          string
-		replyToSeq    sql.NullInt64
-		mentionsJSON  string
-		isDecision    int
-		reviewStatus  string
-		createdAt     string
+		m               domain.Message
+		authorIsHuman   int
+		kind            string
+		replyToSeq      sql.NullInt64
+		mentionsJSON    string
+		isDecision      int
+		reviewStatus    string
+		attachmentsJSON string
+		createdAt       string
 	)
 	err := sc.Scan(
 		&m.ID,
@@ -42,6 +43,7 @@ func scanMessage(sc scanner) (domain.Message, error) {
 		&isDecision,
 		&m.CommitSHA,
 		&reviewStatus,
+		&attachmentsJSON,
 		&createdAt,
 	)
 	if err != nil {
@@ -58,6 +60,12 @@ func scanMessage(sc scanner) (domain.Message, error) {
 	}
 	m.IsDecision = isDecision == 1
 	m.ReviewStatus = domain.ReviewStatus(reviewStatus)
+	if strings.TrimSpace(attachmentsJSON) != "" && attachmentsJSON != "[]" {
+		var atts []domain.Attachment
+		if err := json.Unmarshal([]byte(attachmentsJSON), &atts); err == nil && len(atts) > 0 {
+			m.Attachments = atts
+		}
+	}
 	m.CreatedAt = parseTime(createdAt)
 	return m, nil
 }
@@ -320,7 +328,7 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 			"Allowed kinds: chat, proposal, decision, pass",
 		)
 	}
-	content, err := domain.ValidateContent(in.Content, kind)
+	content, err := domain.ValidateContentWithAttachments(in.Content, kind, len(in.AttachmentIDs) > 0)
 	if err != nil {
 		return domain.PostMessageResult{}, domain.Room{}, domain.Member{}, err
 	}
@@ -498,6 +506,17 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 		mentions := domain.ResolveMentions(content, in.Mentions, roster)
 		mentionsBytes, _ := json.Marshal(mentions)
 
+		attachments, err := loadAttachmentsForRoomTx(ctx, tx, slug, in.AttachmentIDs)
+		if err != nil {
+			return err
+		}
+		attachmentsJSON := "[]"
+		if len(attachments) > 0 {
+			if ab, mErr := json.Marshal(attachments); mErr == nil {
+				attachmentsJSON = string(ab)
+			}
+		}
+
 		// 7. Atomically allocate next seq and insert message.
 		newSeq = currentSeq + 1
 		nowTime := time.Now().UTC()
@@ -512,10 +531,10 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO messages (
 				room_slug, seq, member_id, author_name, author_is_human,
-				kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, attachments_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, slug, newSeq, member.MemberID, member.DisplayName, boolToInt(member.IsHuman),
-			string(kind), content, replyVal, string(mentionsBytes), boolToInt(isDecision), commitSHA, string(in.ReviewStatus), nowStr)
+			string(kind), content, replyVal, string(mentionsBytes), boolToInt(isDecision), commitSHA, string(in.ReviewStatus), attachmentsJSON, nowStr)
 		if err != nil {
 			return fmt.Errorf("insert message: %w", err)
 		}
@@ -588,6 +607,7 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 			IsDecision:    isDecision,
 			CommitSHA:     commitSHA,
 			ReviewStatus:  in.ReviewStatus,
+			Attachments:   attachments,
 			CreatedAt:     nowTime,
 		}
 		result = domain.PostMessageResult{

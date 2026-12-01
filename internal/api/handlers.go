@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -411,6 +413,7 @@ func (h *Handlers) PostMessage(w http.ResponseWriter, r *http.Request) {
 		Mentions        []string            `json:"mentions"`
 		CommitSHA       string              `json:"commit_sha"`
 		ReviewStatus    domain.ReviewStatus `json:"review_status"`
+		AttachmentIDs   []string            `json:"attachment_ids"`
 		ExpectedLastSeq *int64              `json:"expected_last_seq"`
 		AbortIfStale    bool                `json:"abort_if_stale"`
 		AbortIfHuman    bool                `json:"abort_if_human"`
@@ -425,7 +428,7 @@ func (h *Handlers) PostMessage(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if in.AsHuman || (in.MemberID == "" && strings.TrimSpace(in.AuthorName) != "") {
-		res, err = h.svc.PostHumanMessage(r.Context(), slug, in.AuthorName, in.Content, in.Kind, in.ReplyToSeq, in.Mentions, in.CommitSHA, in.ReviewStatus)
+		res, err = h.svc.PostHumanMessage(r.Context(), slug, in.AuthorName, in.Content, in.Kind, in.ReplyToSeq, in.Mentions, in.CommitSHA, in.ReviewStatus, in.AttachmentIDs)
 	} else {
 		res, err = h.svc.PostMessage(r.Context(), domain.PostMessageInput{
 			Room:            slug,
@@ -436,6 +439,7 @@ func (h *Handlers) PostMessage(w http.ResponseWriter, r *http.Request) {
 			Mentions:        in.Mentions,
 			CommitSHA:       in.CommitSHA,
 			ReviewStatus:    in.ReviewStatus,
+			AttachmentIDs:   in.AttachmentIDs,
 			ExpectedLastSeq: in.ExpectedLastSeq,
 			AbortIfStale:    in.AbortIfStale,
 			AbortIfHuman:    in.AbortIfHuman,
@@ -446,6 +450,79 @@ func (h *Handlers) PostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handlers) UploadAttachments(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	// Cap overall multipart request size cleanly (up to MaxAttachmentsPerMessage files, 64MB each, capped at 128MB per batch).
+	r.Body = http.MaxBytesReader(w, r.Body, (128<<20)+1024*1024)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, string(domain.ErrInvalidArgument), "invalid multipart upload: "+err.Error(), "")
+		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
+
+	files := r.MultipartForm.File["file"]
+	if len(files) == 0 {
+		files = r.MultipartForm.File["files"]
+	}
+	if len(files) == 0 {
+		writeAPIError(w, http.StatusBadRequest, string(domain.ErrInvalidArgument), "no files uploaded (expected multipart field 'file')", "")
+		return
+	}
+	if len(files) > domain.MaxAttachmentsPerMessage {
+		writeAPIError(w, http.StatusBadRequest, string(domain.ErrInvalidArgument), fmt.Sprintf("too many files (max %d per upload)", domain.MaxAttachmentsPerMessage), "")
+		return
+	}
+
+	uploaded := make([]domain.Attachment, 0, len(files))
+	for _, fh := range files {
+		f, err := fh.Open()
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, string(domain.ErrInvalidArgument), "open uploaded file: "+err.Error(), "")
+			return
+		}
+		att, err := h.svc.UploadAttachment(r.Context(), slug, fh.Filename, fh.Header.Get("Content-Type"), f)
+		_ = f.Close()
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		uploaded = append(uploaded, att)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"attachments": uploaded})
+}
+
+func (h *Handlers) ServeAttachment(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	att, err := h.svc.GetAttachment(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if _, statErr := os.Stat(att.LocalPath); statErr != nil {
+		writeAPIError(w, http.StatusNotFound, "ATTACHMENT_NOT_FOUND", "attachment file missing on disk", "")
+		return
+	}
+
+	_, _, inlineSafe := domain.ClassifyAttachment(att.Name, att.ContentType)
+	forceDownload := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true" || !inlineSafe
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'none'; script-src 'none'")
+	if att.ContentType != "" {
+		w.Header().Set("Content-Type", att.ContentType)
+	}
+	encodedName := url.PathEscape(att.Name)
+	if forceDownload {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", encodedName))
+	} else {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename*=UTF-8''%s", encodedName))
+	}
+	http.ServeFile(w, r, att.LocalPath)
 }
 
 func (h *Handlers) ToggleDecision(w http.ResponseWriter, r *http.Request) {

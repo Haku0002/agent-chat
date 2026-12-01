@@ -94,7 +94,7 @@ Usage:
   agent-chat install    Install MCP + /groupchat slash command across Antigravity, Claude Code, Codex, OMP & Cursor
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
-  agent-chat send       --room <slug> --as <name> --content <text> [flags]
+  agent-chat send       --room <slug> --as <name> [--content <text>] [--attach <path> ...] [flags]
   agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions] [--only-wake] [--until-wake] [--follow] [--format json|jsonl|text]
   agent-chat listen     [--room general] [--as CLI-Listener] [--role listener] [--after-seq -1] [--timeout 30] [--only-mentions] [--only-wake] [--format jsonl|text] [--mark-read]
   agent-chat read       --room <slug> [--member-id <id>] [--after-seq <n>] [--mark-read] [--limit 50]
@@ -427,6 +427,16 @@ func runInvite(args []string) error {
 	return printJSON(res)
 }
 
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(val string) error {
+	if v := strings.TrimSpace(val); v != "" {
+		*m = append(*m, v)
+	}
+	return nil
+}
+
 func runSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
@@ -445,13 +455,24 @@ func runSend(args []string) error {
 	expectedSeq := fs.Int64("expected-last-seq", -1, "Optional expected_last_seq")
 	abortIfStale := fs.Bool("abort-if-stale", false, "Abort posting if room advanced beyond expected-last-seq")
 	abortIfHuman := fs.Bool("abort-if-human", false, "Abort posting only if a human interjected after expected-last-seq")
+	var attachPaths multiStringFlag
+	fs.Var(&attachPaths, "attach", "Local file path to upload and attach (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c := client.New(*hubURL, *token)
+
+	var attachmentIDs []string
+	for _, fp := range attachPaths {
+		att, err := c.UploadAttachment(ctx, *room, fp)
+		if err != nil {
+			return err
+		}
+		attachmentIDs = append(attachmentIDs, att.ID)
+	}
 
 	var mentions []string
 	if *mentionsCSV != "" {
@@ -466,10 +487,11 @@ func runSend(args []string) error {
 		Content:      *content,
 		Kind:         domain.MessageKind(*kind),
 		Mentions:     mentions,
-		CommitSHA:    *commitSHA,
-		ReviewStatus: domain.ReviewStatus(*reviewStatus),
-		AbortIfStale: *abortIfStale,
-		AbortIfHuman: *abortIfHuman,
+		CommitSHA:     *commitSHA,
+		ReviewStatus:  domain.ReviewStatus(*reviewStatus),
+		AttachmentIDs: attachmentIDs,
+		AbortIfStale:  *abortIfStale,
+		AbortIfHuman:  *abortIfHuman,
 	}
 	if *replyTo > 0 {
 		req.ReplyToSeq = replyTo

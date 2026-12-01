@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -505,5 +506,100 @@ func TestTypingIndicatorBroadcastAndClearOnPost(t *testing.T) {
 	}
 	if active := svc.ListTyping("general"); len(active) != 0 {
 		t.Fatalf("expected 0 active typers after post, got %+v", active)
+	}
+}
+
+func TestAttachmentUploadServeDownloadAndPostMessage(t *testing.T) {
+	ts, _ := newTestServer(t, "")
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	// 1. Minimal valid PNG bytes.
+	pngBytes := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xDE,
+	}
+	p1, _ := mw.CreateFormFile("file", "渲染测试.png")
+	_, _ = p1.Write(pngBytes)
+
+	// 2. Active SVG must be forced to attachment download (XSS safety).
+	p2, _ := mw.CreateFormFile("file", "diagram.svg")
+	_, _ = p2.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+
+	// 3. 3D render format (.exr) arbitrary binary file.
+	p3, _ := mw.CreateFormFile("file", "beauty_pass.exr")
+	_, _ = p3.Write([]byte{0x76, 0x2f, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00})
+	_ = mw.Close()
+
+	resp, err := http.Post(ts.URL+"/api/v1/rooms/general/attachments", mw.FormDataContentType(), &body)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload attachments failed: resp=%v err=%v", resp, err)
+	}
+	var upOut struct {
+		Attachments []domain.Attachment `json:"attachments"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&upOut); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if len(upOut.Attachments) != 3 {
+		t.Fatalf("expected 3 uploaded attachments, got %+v", upOut.Attachments)
+	}
+	pngAtt, svgAtt, exrAtt := upOut.Attachments[0], upOut.Attachments[1], upOut.Attachments[2]
+	if pngAtt.Kind != "image" || pngAtt.ContentType != "image/png" || pngAtt.LocalPath == "" {
+		t.Fatalf("unexpected png attachment: %+v", pngAtt)
+	}
+	if exrAtt.Kind != "file" || exrAtt.ContentType != "image/x-exr" {
+		t.Fatalf("unexpected exr attachment: %+v", exrAtt)
+	}
+
+	// Serve PNG inline with nosniff + CSP.
+	rPng, err := http.Get(ts.URL + pngAtt.URL)
+	if err != nil || rPng.StatusCode != http.StatusOK {
+		t.Fatalf("serve png failed: resp=%v err=%v", rPng, err)
+	}
+	if rPng.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(rPng.Header.Get("Content-Disposition"), "inline;") {
+		t.Fatalf("unexpected png headers: %+v", rPng.Header)
+	}
+	gotPng, _ := io.ReadAll(rPng.Body)
+	_ = rPng.Body.Close()
+	if !bytes.Equal(gotPng, pngBytes) {
+		t.Fatalf("served png bytes mismatch")
+	}
+
+	// Serve SVG MUST force attachment disposition to prevent stored XSS.
+	rSvg, err := http.Get(ts.URL + svgAtt.URL)
+	if err != nil || rSvg.StatusCode != http.StatusOK {
+		t.Fatalf("serve svg failed: resp=%v err=%v", rSvg, err)
+	}
+	_ = rSvg.Body.Close()
+	if !strings.HasPrefix(rSvg.Header.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected forced attachment Content-Disposition for SVG, got %q", rSvg.Header.Get("Content-Disposition"))
+	}
+
+	// Post attachment-only message (empty content allowed when attachment_ids present!).
+	msgBody, _ := json.Marshal(map[string]any{
+		"as_human":       true,
+		"author_name":    "Haku-主管不是主人",
+		"content":        "",
+		"attachment_ids": []string{pngAtt.ID, exrAtt.ID},
+	})
+	rPost, err := http.Post(ts.URL+"/api/v1/rooms/general/messages", "application/json", bytes.NewReader(msgBody))
+	if err != nil || rPost.StatusCode != http.StatusOK {
+		t.Fatalf("post attachment-only msg failed: resp=%v err=%v", rPost, err)
+	}
+	var postRes domain.PostMessageResult
+	_ = json.NewDecoder(rPost.Body).Decode(&postRes)
+	_ = rPost.Body.Close()
+	if !postRes.Posted || postRes.Message == nil || len(postRes.Message.Attachments) != 2 {
+		t.Fatalf("expected posted message with 2 attachments, got %+v", postRes)
+	}
+	if postRes.Message.Attachments[0].Name != "渲染测试.png" || postRes.Message.Attachments[1].Name != "beauty_pass.exr" {
+		t.Fatalf("unexpected attachments on posted message: %+v", postRes.Message.Attachments)
 	}
 }

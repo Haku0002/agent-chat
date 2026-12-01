@@ -8,6 +8,7 @@ import {
   setStoredToken,
 } from "./api/client";
 import type {
+  Attachment,
   ConnectionState,
   Member,
   Message,
@@ -109,6 +110,10 @@ export const App: React.FC = () => {
   const [searching, setSearching] = useState(false);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [sending, setSending] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
 
   const [showConnect, setShowConnect] = useState(false);
   const [showCreateRoom, setShowCreateRoom] = useState(false);
@@ -323,6 +328,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setTypingMap({});
+    setPendingAttachments([]);
+    setDragActive(false);
+    dragDepthRef.current = 0;
   }, [activeSlug]);
 
   useEffect(() => {
@@ -500,11 +508,40 @@ export const App: React.FC = () => {
     [notify],
   );
 
+  const handleUploadFiles = useCallback(
+    async (rawFiles: File[]) => {
+      if (rawFiles.length === 0) return;
+      const slug = activeSlugRef.current;
+      const roomLeft = Math.max(0, 10 - pendingAttachments.length);
+      if (roomLeft === 0) {
+        notify("单条消息最多附加 10 个文件");
+        return;
+      }
+      const batch = rawFiles.slice(0, roomLeft);
+      setUploadingFiles(true);
+      try {
+        const uploaded = await api.uploadAttachments(slug, batch);
+        if (activeSlugRef.current === slug && uploaded.length > 0) {
+          setPendingAttachments((prev) => [...prev, ...uploaded].slice(0, 10));
+        }
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "文件上传失败");
+      } finally {
+        setUploadingFiles(false);
+      }
+    },
+    [notify, pendingAttachments.length],
+  );
+
+  const handleRemovePendingAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
   const handleSend = useCallback(
     async (
       content: string,
       kind: PostableKind,
-      extra?: { commit_sha?: string; review_status?: string },
+      extra?: { commit_sha?: string; review_status?: string; attachment_ids?: string[] },
     ) => {
       setSending(true);
       try {
@@ -515,8 +552,10 @@ export const App: React.FC = () => {
           reply_to_seq: replyTo?.seq,
           commit_sha: extra?.commit_sha,
           review_status: extra?.review_status,
+          attachment_ids: extra?.attachment_ids,
         });
         setReplyTo(null);
+        setPendingAttachments([]);
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : "Failed to send message");
       } finally {
@@ -722,7 +761,44 @@ export const App: React.FC = () => {
         onToggleTheme={toggleTheme}
       />
 
-      <main className="main-pane">
+      <main
+        className={dragActive ? "main-pane drag-active" : "main-pane"}
+        onDragEnter={(e) => {
+          if (!e.dataTransfer?.types?.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setDragActive(true);
+        }}
+        onDragOver={(e) => {
+          if (!e.dataTransfer?.types?.includes("Files")) return;
+          e.preventDefault();
+        }}
+        onDragLeave={(e) => {
+          if (!e.dataTransfer?.types?.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setDragActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setDragActive(false);
+          const dropped = Array.from(e.dataTransfer?.files ?? []);
+          if (dropped.length > 0) {
+            void handleUploadFiles(dropped);
+          }
+        }}
+      >
+        {dragActive && (
+          <div className="drop-overlay" aria-live="polite">
+            <div className="drop-overlay-card">
+              <div className="drop-overlay-title">松开即可上传到 #{activeRoom.slug}</div>
+              <div className="drop-overlay-sub">支持图片、视频、音频、PDF、代码、EXR / Blend 等任意文件（单文件最大 64 MB）</div>
+            </div>
+          </div>
+        )}
         <RoomHeader
           room={activeRoom}
           decisionCount={decisionCount}
@@ -764,8 +840,12 @@ export const App: React.FC = () => {
           humanNickname={humanNickname}
           replyTo={replyTo}
           sending={sending}
+          uploading={uploadingFiles}
+          pendingAttachments={pendingAttachments}
           typingNames={typingNames}
           workingNames={workingNames}
+          onUploadFiles={handleUploadFiles}
+          onRemovePendingAttachment={handleRemovePendingAttachment}
           onTypingChange={handleTypingChange}
           onUpdateNickname={handleUpdateNickname}
           onCancelReply={cancelReply}

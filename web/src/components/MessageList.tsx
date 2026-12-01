@@ -5,16 +5,26 @@ import {
   CheckCircle2,
   Copy,
   CornerUpLeft,
+  Download,
+  ExternalLink,
+  Eye,
   FastForward,
+  File as FileIcon,
+  FileArchive,
+  FileText,
+  Film,
   GitCommitHorizontal,
   MessageSquarePlus,
+  Music,
   PlugZap,
   X,
 } from "lucide-react";
 import {
+  type Attachment,
   type Member,
   type Message,
   type ThemeMode,
+  formatBytes,
   getClientVisual,
 } from "../types/domain";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -54,6 +64,102 @@ function reviewBadgeClass(status: string): string {
   }
 }
 
+function extBadge(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0 || dot === name.length - 1) return "FILE";
+  return name.slice(dot + 1).toUpperCase().slice(0, 6);
+}
+
+const AttachmentFileCard: React.FC<{
+  att: Attachment;
+  onNotify: (msg: string) => void;
+}> = ({ att, onNotify }) => {
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const canInlineText = att.kind === "text" && att.size <= 128 * 1024;
+
+  const toggleTextPreview = async () => {
+    if (previewOpen) {
+      setPreviewOpen(false);
+      return;
+    }
+    setPreviewOpen(true);
+    if (previewText !== null || previewLoading) return;
+    setPreviewLoading(true);
+    try {
+      const resp = await fetch(att.url);
+      const txt = await resp.text();
+      setPreviewText(txt.length > 24000 ? txt.slice(0, 24000) + "\n… (truncated)" : txt);
+    } catch {
+      setPreviewText("无法加载文本预览");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const copyLocalPath = async () => {
+    if (!att.local_path) return;
+    try {
+      await navigator.clipboard.writeText(att.local_path);
+      onNotify(`已复制路径: ${att.name}`);
+    } catch {
+      onNotify("Clipboard write unavailable");
+    }
+  };
+
+  return (
+    <div className="att-file-card">
+      <div className="att-file-main">
+        <div className="att-file-badge mono">
+          {att.kind === "archive" ? (
+            <FileArchive size={15} />
+          ) : att.kind === "text" || att.kind === "pdf" ? (
+            <FileText size={15} />
+          ) : (
+            <FileIcon size={15} />
+          )}
+          <span>{extBadge(att.name)}</span>
+        </div>
+        <div className="att-file-info">
+          <div className="att-file-name" title={att.name}>{att.name}</div>
+          <div className="att-file-meta mono">
+            {formatBytes(att.size)} · {att.content_type}
+          </div>
+        </div>
+        <div className="att-file-actions">
+          {canInlineText && (
+            <button type="button" className="btn" style={{ height: 24, fontSize: 11, padding: "0 7px" }} onClick={() => void toggleTextPreview()}>
+              <Eye size={12} />
+              <span>{previewOpen ? "收起" : "预览"}</span>
+            </button>
+          )}
+          {att.kind === "pdf" && (
+            <a className="btn" style={{ height: 24, fontSize: 11, padding: "0 7px", textDecoration: "none" }} href={att.url} target="_blank" rel="noopener noreferrer">
+              <ExternalLink size={12} />
+              <span>打开</span>
+            </a>
+          )}
+          {att.local_path && (
+            <button type="button" className="icon-btn" title={`复制本地路径: ${att.local_path}`} onClick={() => void copyLocalPath()}>
+              <Copy size={12} />
+            </button>
+          )}
+          <a className="icon-btn" title={`下载 ${att.name}`} href={`${att.url}?download=1`} download={att.name}>
+            <Download size={13} />
+          </a>
+        </div>
+      </div>
+      {previewOpen && (
+        <pre className="att-text-preview mono">
+          {previewLoading ? "Loading..." : (previewText ?? "")}
+        </pre>
+      )}
+    </div>
+  );
+};
+
 interface MessageRowProps {
   msg: Message;
   displayName: string;
@@ -67,6 +173,7 @@ interface MessageRowProps {
   onToggleDecision: (msg: Message) => Promise<void>;
   onFilterCommit: (sha: string) => void;
   onJumpToSeq: (seq: number) => void;
+  onOpenLightbox: (att: Attachment) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -83,6 +190,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
   onToggleDecision,
   onFilterCommit,
   onJumpToSeq,
+  onOpenLightbox,
   onNotify,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -185,7 +293,82 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
           </button>
         )}
 
-        <MarkdownRenderer content={msg.content} theme={theme} />
+        {msg.content.trim().length > 0 && <MarkdownRenderer content={msg.content} theme={theme} />}
+
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="msg-attachments">
+            {msg.attachments.map((att) => {
+              if (att.kind === "image") {
+                return (
+                  <div key={att.id} className="att-image-card">
+                    <button
+                      type="button"
+                      className="att-image-btn"
+                      title={`点击查看大图: ${att.name} (${formatBytes(att.size)})`}
+                      onClick={() => onOpenLightbox(att)}
+                    >
+                      <img src={att.url} alt={att.name} loading="lazy" />
+                    </button>
+                    <div className="att-media-bar">
+                      <span className="att-media-name" title={att.name}>{att.name}</span>
+                      <span className="att-media-size mono">{formatBytes(att.size)}</span>
+                      {att.local_path && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 22, height: 22 }}
+                          title={`复制本地路径: ${att.local_path}`}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(att.local_path!).then(
+                              () => onNotify(`已复制路径: ${att.name}`),
+                              () => onNotify("Clipboard write unavailable"),
+                            );
+                          }}
+                        >
+                          <Copy size={11} />
+                        </button>
+                      )}
+                      <a className="icon-btn" style={{ width: 22, height: 22 }} title={`下载 ${att.name}`} href={`${att.url}?download=1`} download={att.name}>
+                        <Download size={12} />
+                      </a>
+                    </div>
+                  </div>
+                );
+              }
+              if (att.kind === "video") {
+                return (
+                  <div key={att.id} className="att-media-card">
+                    <video className="att-video" controls preload="metadata" src={att.url} />
+                    <div className="att-media-bar">
+                      <Film size={12} style={{ flexShrink: 0 }} />
+                      <span className="att-media-name" title={att.name}>{att.name}</span>
+                      <span className="att-media-size mono">{formatBytes(att.size)}</span>
+                      <a className="icon-btn" style={{ width: 22, height: 22 }} title={`下载 ${att.name}`} href={`${att.url}?download=1`} download={att.name}>
+                        <Download size={12} />
+                      </a>
+                    </div>
+                  </div>
+                );
+              }
+              if (att.kind === "audio") {
+                return (
+                  <div key={att.id} className="att-media-card att-audio-card">
+                    <div className="att-media-bar" style={{ marginBottom: 6 }}>
+                      <Music size={12} style={{ flexShrink: 0 }} />
+                      <span className="att-media-name" title={att.name}>{att.name}</span>
+                      <span className="att-media-size mono">{formatBytes(att.size)}</span>
+                      <a className="icon-btn" style={{ width: 22, height: 22 }} title={`下载 ${att.name}`} href={`${att.url}?download=1`} download={att.name}>
+                        <Download size={12} />
+                      </a>
+                    </div>
+                    <audio className="att-audio" controls preload="metadata" src={att.url} />
+                  </div>
+                );
+              }
+              return <AttachmentFileCard key={att.id} att={att} onNotify={onNotify} />;
+            })}
+          </div>
+        )}
       </div>
 
       <div className="msg-actions">
@@ -243,6 +426,16 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   const pinnedRef = useRef(true);
   const [pinnedBottom, setPinnedBottom] = useState(true);
   const [flashSeq, setFlashSeq] = useState<number | null>(null);
+  const [lightboxAtt, setLightboxAtt] = useState<Attachment | null>(null);
+
+  useEffect(() => {
+    if (!lightboxAtt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxAtt(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxAtt]);
 
   const memberMetaById = useMemo(() => {
     const map = new Map<string, { displayName: string; clientType: string; role: string }>();
@@ -388,6 +581,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                 onToggleDecision={onToggleDecision}
                 onFilterCommit={onFilterCommit}
                 onJumpToSeq={jumpToSeq}
+                onOpenLightbox={setLightboxAtt}
                 onNotify={onNotify}
               />
             );
@@ -400,6 +594,56 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
           <ArrowDown size={13} />
           <span>Jump to latest (#{messages[messages.length - 1]?.seq ?? 0})</span>
         </button>
+      )}
+
+      {lightboxAtt && (
+        <div
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxAtt.name}
+          onClick={() => setLightboxAtt(null)}
+        >
+          <div className="lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-bar">
+              <div style={{ minWidth: 0 }}>
+                <div className="lightbox-title">{lightboxAtt.name}</div>
+                <div className="lightbox-sub mono">
+                  {formatBytes(lightboxAtt.size)}
+                  {lightboxAtt.local_path ? ` · ${lightboxAtt.local_path}` : ""}
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                {lightboxAtt.local_path && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 28, fontSize: 12 }}
+                    onClick={() => {
+                      void navigator.clipboard.writeText(lightboxAtt.local_path!).then(
+                        () => onNotify(`已复制路径: ${lightboxAtt.name}`),
+                        () => onNotify("Clipboard write unavailable"),
+                      );
+                    }}
+                  >
+                    <Copy size={12} />
+                    <span>复制路径</span>
+                  </button>
+                )}
+                <a className="btn btn-primary" style={{ height: 28, fontSize: 12, textDecoration: "none" }} href={`${lightboxAtt.url}?download=1`} download={lightboxAtt.name}>
+                  <Download size={12} />
+                  <span>下载原图</span>
+                </a>
+                <button type="button" className="icon-btn" aria-label="Close preview" onClick={() => setLightboxAtt(null)}>
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="lightbox-stage">
+              <img src={lightboxAtt.url} alt={lightboxAtt.name} />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

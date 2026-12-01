@@ -1,4 +1,5 @@
 import {
+  type Attachment,
   type ConnectionState,
   type Member,
   type Message,
@@ -242,6 +243,46 @@ export const api = {
     return request(qs ? `${base}?${qs}` : base);
   },
 
+  async uploadAttachments(slug: string, files: File[]): Promise<Attachment[]> {
+    const form = new FormData();
+    for (const f of files) {
+      form.append("file", f, f.name);
+    }
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    const resp = await fetch(`/api/v1/rooms/${encodeURIComponent(slug)}/attachments`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    const text = await resp.text();
+    let parsed: unknown = null;
+    if (text.trim().length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!resp.ok) {
+      if (isRecord(parsed) && isRecord(parsed.error)) {
+        const errObj = parsed.error;
+        throw new APIError(
+          resp.status,
+          typeof errObj.code === "string" ? errObj.code : "UPLOAD_FAILED",
+          typeof errObj.message === "string" ? errObj.message : resp.statusText,
+          typeof errObj.hint === "string" ? errObj.hint : "",
+        );
+      }
+      throw new APIError(resp.status, "UPLOAD_FAILED", text.trim() || resp.statusText);
+    }
+    const data = parsed as { attachments?: Attachment[] } | null;
+    return data?.attachments ?? [];
+  },
+
   async postHumanMessage(
     slug: string,
     input: {
@@ -251,6 +292,7 @@ export const api = {
       reply_to_seq?: number;
       commit_sha?: string;
       review_status?: string;
+      attachment_ids?: string[];
     },
   ): Promise<{ posted: boolean; message?: Message }> {
     return request(`/api/v1/rooms/${encodeURIComponent(slug)}/messages`, {

@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -466,7 +467,7 @@ func (s *Service) PostMessage(ctx context.Context, in domain.PostMessageInput) (
 }
 
 // PostHumanMessage ensures the room's human member exists and posts on their behalf.
-func (s *Service) PostHumanMessage(ctx context.Context, slug, authorName, content string, kind domain.MessageKind, replyToSeq *int64, mentions []string, commitSHA string, reviewStatus domain.ReviewStatus) (domain.PostMessageResult, error) {
+func (s *Service) PostHumanMessage(ctx context.Context, slug, authorName, content string, kind domain.MessageKind, replyToSeq *int64, mentions []string, commitSHA string, reviewStatus domain.ReviewStatus, attachmentIDs []string) (domain.PostMessageResult, error) {
 	human, err := s.store.EnsureHumanMember(ctx, slug, authorName)
 	if err != nil {
 		return domain.PostMessageResult{}, err
@@ -477,15 +478,24 @@ func (s *Service) PostHumanMessage(ctx context.Context, slug, authorName, conten
 		kind = domain.KindChat
 	}
 	return s.PostMessage(ctx, domain.PostMessageInput{
-		Room:         slug,
-		MemberID:     human.MemberID,
-		Content:      content,
-		Kind:         kind,
-		ReplyToSeq:   replyToSeq,
-		Mentions:     mentions,
-		CommitSHA:    commitSHA,
-		ReviewStatus: reviewStatus,
+		Room:          slug,
+		MemberID:      human.MemberID,
+		Content:       content,
+		Kind:          kind,
+		ReplyToSeq:    replyToSeq,
+		Mentions:      mentions,
+		CommitSHA:     commitSHA,
+		ReviewStatus:  reviewStatus,
+		AttachmentIDs: attachmentIDs,
 	})
+}
+
+func (s *Service) UploadAttachment(ctx context.Context, slug, filename, contentType string, r io.Reader) (domain.Attachment, error) {
+	return s.store.SaveAttachment(ctx, slug, filename, contentType, r)
+}
+
+func (s *Service) GetAttachment(ctx context.Context, id string) (domain.Attachment, error) {
+	return s.store.GetAttachment(ctx, id)
 }
 
 func (s *Service) SetHumanNickname(ctx context.Context, slug, nickname string) (domain.Member, error) {

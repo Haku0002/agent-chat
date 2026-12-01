@@ -2,17 +2,26 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CornerUpLeft,
   Download,
+  File as FileIcon,
+  FileArchive,
+  FileText,
+  Film,
   GitCompareArrows,
+  Loader2,
+  Music,
+  Paperclip,
   Pause,
   Play,
   Send,
   X,
 } from "lucide-react";
 import {
+  type Attachment,
   type Member,
   type Message,
   type PostableKind,
   type Room,
+  formatBytes,
   getClientVisual,
 } from "../types/domain";
 
@@ -22,15 +31,19 @@ interface ComposerProps {
   humanNickname: string;
   replyTo: Message | null;
   sending: boolean;
+  uploading: boolean;
+  pendingAttachments: Attachment[];
   typingNames: string[];
   workingNames: string[];
+  onUploadFiles: (files: File[]) => Promise<void>;
+  onRemovePendingAttachment: (id: string) => void;
   onTypingChange: (typing: boolean) => void;
   onUpdateNickname: (nickname: string) => Promise<void>;
   onCancelReply: () => void;
   onSend: (
     content: string,
     kind: PostableKind,
-    extra?: { commit_sha?: string; review_status?: string },
+    extra?: { commit_sha?: string; review_status?: string; attachment_ids?: string[] },
   ) => Promise<void>;
   onTogglePause: () => Promise<void>;
   onOpenDivergence: () => void;
@@ -69,8 +82,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   humanNickname,
   replyTo,
   sending,
+  uploading,
+  pendingAttachments,
   typingNames,
   workingNames,
+  onUploadFiles,
+  onRemovePendingAttachment,
   onTypingChange,
   onUpdateNickname,
   onCancelReply,
@@ -90,6 +107,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   const [mentionStart, setMentionStart] = useState<number>(-1);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const typingActiveRef = useRef(false);
   const lastTypingPingRef = useRef(0);
   const typingStopTimerRef = useRef<number | null>(null);
@@ -216,19 +234,79 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
     });
   };
 
+  const normalizePastedFile = (file: File, index: number): File => {
+    const rawName = (file.name || "").trim();
+    if (rawName && rawName.toLowerCase() !== "image.png" && rawName.toLowerCase() !== "blob") {
+      return file;
+    }
+    const extMap: Record<string, string> = {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+      "image/gif": "gif",
+      "image/bmp": "bmp",
+      "video/mp4": "mp4",
+      "video/webm": "webm",
+      "audio/mpeg": "mp3",
+      "audio/wav": "wav",
+      "application/pdf": "pdf",
+      "text/plain": "txt",
+    };
+    const ext = extMap[(file.type || "").toLowerCase()] || "bin";
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const suffix = index > 0 ? `-${index + 1}` : "";
+    return new File([file], `paste-${stamp}${suffix}.${ext}`, { type: file.type || "application/octet-stream" });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const picked: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item && item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) picked.push(normalizePastedFile(f, picked.length));
+        }
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        if (f) picked.push(normalizePastedFile(f, picked.length));
+      }
+    }
+    if (picked.length > 0) {
+      const hasPlainText = Boolean(dt.getData("text/plain"));
+      if (!hasPlainText) {
+        e.preventDefault();
+      }
+      void onUploadFiles(picked);
+    }
+  };
+
   const submit = async () => {
     const trimmed = text.trim();
-    if (!trimmed || sending) return;
+    if ((!trimmed && pendingAttachments.length === 0) || sending || uploading) return;
     stopTypingSignal();
     const sha = commitSHA.trim();
     const rev = reviewStatus.trim();
+    const attIDs = pendingAttachments.map((a) => a.id);
     setText("");
     setMentionQuery(null);
     setMentionStart(-1);
     await onSend(
       trimmed,
       kind,
-      sha || rev ? { commit_sha: sha || undefined, review_status: rev || undefined } : undefined,
+      sha || rev || attIDs.length > 0
+        ? {
+            commit_sha: sha || undefined,
+            review_status: rev || undefined,
+            attachment_ids: attIDs.length > 0 ? attIDs : undefined,
+          }
+        : undefined,
     );
     setKind("chat");
     setCommitSHA("");
@@ -462,7 +540,76 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
         </div>
       )}
 
+      {(pendingAttachments.length > 0 || uploading) && (
+        <div className="pending-attachments" aria-label="Pending attachments">
+          {pendingAttachments.map((att) => (
+            <div key={att.id} className="pending-chip" title={`${att.name} (${formatBytes(att.size)})`}>
+              {att.kind === "image" ? (
+                <img className="pending-thumb" src={att.url} alt={att.name} />
+              ) : (
+                <span className="pending-icon" aria-hidden="true">
+                  {att.kind === "video" ? (
+                    <Film size={14} />
+                  ) : att.kind === "audio" ? (
+                    <Music size={14} />
+                  ) : att.kind === "archive" ? (
+                    <FileArchive size={14} />
+                  ) : att.kind === "text" || att.kind === "pdf" ? (
+                    <FileText size={14} />
+                  ) : (
+                    <FileIcon size={14} />
+                  )}
+                </span>
+              )}
+              <div className="pending-meta">
+                <span className="pending-name">{att.name}</span>
+                <span className="pending-size mono">{formatBytes(att.size)}</span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn pending-remove"
+                aria-label={`Remove ${att.name}`}
+                title="移除附件"
+                onClick={() => onRemovePendingAttachment(att.id)}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+          {uploading && (
+            <div className="pending-chip uploading">
+              <Loader2 size={14} className="spin-icon" />
+              <span className="pending-name">正在上传…</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) {
+            void onUploadFiles(picked);
+          }
+          e.target.value = "";
+        }}
+      />
+
       <div className="composer-well">
+        <button
+          type="button"
+          className="icon-btn composer-attach-btn"
+          title="上传文件 / 多媒体（也支持直接 Ctrl+V 粘贴或拖拽文件）"
+          aria-label="Upload files or media"
+          disabled={uploading}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {uploading ? <Loader2 size={16} className="spin-icon" /> : <Paperclip size={16} />}
+        </button>
         <textarea
           ref={textareaRef}
           className="composer-textarea"
@@ -473,20 +620,21 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
             detectMention(e.target.value, e.target.selectionStart ?? e.target.value.length);
             notifyTypingInput(e.target.value);
           }}
+          onPaste={handlePaste}
           onClick={(e) =>
             detectMention(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)
           }
           onKeyDown={handleKeyDown}
           placeholder={
             room.paused
-              ? `Channel #${room.slug} is paused — write your summary or decision as ${humanNickname} (Enter to send)...`
-              : `Message #${room.slug} as ${humanNickname} — Markdown, LaTeX, Mermaid, @mentions (Enter to send)...`
+              ? `Channel #${room.slug} is paused — write your summary or paste/drop files as ${humanNickname} (Enter to send)...`
+              : `Message #${room.slug} as ${humanNickname} — Markdown, @mentions, Ctrl+V 粘贴图片/拖拽上传任意文件 (Enter 发送)...`
           }
         />
         <button
           type="button"
           className="btn btn-primary"
-          disabled={!text.trim() || sending}
+          disabled={(!text.trim() && pendingAttachments.length === 0) || sending || uploading}
           onClick={() => void submit()}
         >
           <Send size={13} />

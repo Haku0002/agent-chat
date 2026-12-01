@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -281,9 +284,69 @@ type PostRequest struct {
 	Mentions        []string            `json:"mentions,omitempty"`
 	CommitSHA       string              `json:"commit_sha,omitempty"`
 	ReviewStatus    domain.ReviewStatus `json:"review_status,omitempty"`
+	AttachmentIDs   []string            `json:"attachment_ids,omitempty"`
 	ExpectedLastSeq *int64              `json:"expected_last_seq,omitempty"`
 	AbortIfStale    bool                `json:"abort_if_stale,omitempty"`
 	AbortIfHuman    bool                `json:"abort_if_human,omitempty"`
+}
+
+func (c *Client) UploadAttachment(ctx context.Context, slug, filePath string) (domain.Attachment, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return domain.Attachment{}, fmt.Errorf("open attachment %s: %w", filePath, err)
+	}
+	defer f.Close()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", filepath.Base(filePath))
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return domain.Attachment{}, err
+	}
+	if err := mw.Close(); err != nil {
+		return domain.Attachment{}, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/rooms/"+url.PathEscape(slug)+"/attachments", &body)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return domain.Attachment{}, err
+	}
+	if resp.StatusCode >= 400 {
+		var errWrap struct {
+			Error *domain.Error `json:"error"`
+		}
+		if json.Unmarshal(respBytes, &errWrap) == nil && errWrap.Error != nil && errWrap.Error.Code != "" {
+			return domain.Attachment{}, errWrap.Error
+		}
+		return domain.Attachment{}, &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
+	var out struct {
+		Attachments []domain.Attachment `json:"attachments"`
+	}
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return domain.Attachment{}, fmt.Errorf("decode upload response: %w", err)
+	}
+	if len(out.Attachments) == 0 {
+		return domain.Attachment{}, fmt.Errorf("upload returned empty attachment list")
+	}
+	return out.Attachments[0], nil
 }
 
 func (c *Client) PostMessage(ctx context.Context, slug string, req PostRequest) (domain.PostMessageResult, error) {

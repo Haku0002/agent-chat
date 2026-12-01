@@ -36,11 +36,13 @@ func NewRouter(svc *hub.Service, mcp *mcpserver.Server, meta ServerMeta, sec Sec
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/members/{member_id}/read", h.MarkMemberRead)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/typing", h.SetTyping)
 
-	// Messages, Search, Wait & Export
+	// Messages, Attachments, Search, Wait & Export
 	mux.HandleFunc("GET /api/v1/messages/search", h.SearchMessages)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/search", h.SearchMessages)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/messages", h.ReadMessages)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/messages", h.PostMessage)
+	mux.HandleFunc("POST /api/v1/rooms/{slug}/attachments", h.UploadAttachments)
+	mux.HandleFunc("GET /api/v1/attachments/{id}", h.ServeAttachment)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/messages/{seq}/decision", h.ToggleDecision)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/wait", h.WaitForMessages)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/export.md", h.ExportMarkdown)
