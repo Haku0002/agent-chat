@@ -95,8 +95,8 @@ Usage:
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> --content <text> [flags]
-  agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions] [--follow] [--format json|jsonl|text]
-  agent-chat listen     [--room general] [--as CLI-Listener] [--role listener] [--after-seq -1] [--timeout 30] [--only-mentions] [--format jsonl|text] [--mark-read]
+  agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions] [--only-wake] [--follow] [--format json|jsonl|text]
+  agent-chat listen     [--room general] [--as CLI-Listener] [--role listener] [--after-seq -1] [--timeout 30] [--only-mentions] [--only-wake] [--format jsonl|text] [--mark-read]
   agent-chat read       --room <slug> [--member-id <id>] [--after-seq <n>] [--mark-read] [--limit 50]
   agent-chat search     [--room <slug>] [--commit <sha>] [--q <text>] [--review-status <status>]
   agent-chat who        --room <slug>
@@ -518,6 +518,7 @@ type streamOptions struct {
 	AfterSeq     int64
 	TimeoutSec   int
 	OnlyMentions bool
+	OnlyWake     bool
 	Follow       bool
 	Format       string
 	MarkRead     bool
@@ -535,6 +536,7 @@ func addStreamFlags(fs *flag.FlagSet, opts *streamOptions, defaultAs, defaultRol
 	fs.Int64Var(&opts.AfterSeq, "after-seq", defaultAfterSeq, "Wait for messages with seq > after-seq (-1 uses current latest/cursor)")
 	fs.IntVar(&opts.TimeoutSec, "timeout", domain.DefaultWaitTimeoutSec, "Per-poll timeout in seconds (1..120)")
 	fs.BoolVar(&opts.OnlyMentions, "only-mentions", false, "Only wake on mentions or @all")
+	fs.BoolVar(&opts.OnlyWake, "only-wake", false, "Only output messages with mentions_me, mentions_all, or from_human")
 	fs.StringVar(&opts.Format, "format", defaultFormat, "Output format")
 }
 
@@ -593,11 +595,50 @@ func runListen(args []string) error {
 
 var textLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 
-func writeStreamMessages(bw *bufio.Writer, format string, msgs []domain.Message) error {
+type streamLine struct {
+	domain.Message
+	MentionsMe  bool `json:"mentions_me"`
+	MentionsAll bool `json:"mentions_all"`
+	FromHuman   bool `json:"from_human"`
+}
+
+func classifyStreamMessage(msg domain.Message, memberID, asName string) streamLine {
+	var mentionsMe, mentionsAll bool
+	normAs := domain.NormalizeAgentID(asName)
+	for _, target := range msg.Mentions {
+		if target == "all" {
+			mentionsAll = true
+		}
+		if memberID != "" && target == memberID {
+			mentionsMe = true
+		} else if normAs != "" && domain.NormalizeAgentID(target) == normAs {
+			mentionsMe = true
+		}
+	}
+	if !mentionsMe && asName != "" && strings.Contains(strings.ToLower(msg.Content), "@"+strings.ToLower(asName)) {
+		mentionsMe = true
+	}
+	return streamLine{
+		Message:     msg,
+		MentionsMe:  mentionsMe,
+		MentionsAll: mentionsAll,
+		FromHuman:   msg.AuthorIsHuman,
+	}
+}
+
+func isWakeLine(item streamLine) bool {
+	return item.MentionsMe || item.MentionsAll || item.FromHuman
+}
+
+func writeStreamMessages(bw *bufio.Writer, format string, msgs []domain.Message, memberID, asName string, onlyWake bool) error {
 	for _, msg := range msgs {
+		item := classifyStreamMessage(msg, memberID, asName)
+		if onlyWake && !isWakeLine(item) {
+			continue
+		}
 		switch format {
 		case "jsonl":
-			b, err := json.Marshal(msg)
+			b, err := json.Marshal(item)
 			if err != nil {
 				return err
 			}
@@ -620,13 +661,13 @@ func writeStreamMessages(bw *bufio.Writer, format string, msgs []domain.Message)
 	return nil
 }
 
-func writeWaitResult(w io.Writer, bw *bufio.Writer, format string, res domain.WaitForMessagesResult) error {
+func writeWaitResult(w io.Writer, bw *bufio.Writer, format string, res domain.WaitForMessagesResult, memberID, asName string, onlyWake bool) error {
 	if format == "json" {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(res)
 	}
-	return writeStreamMessages(bw, format, res.Messages)
+	return writeStreamMessages(bw, format, res.Messages, memberID, asName, onlyWake)
 }
 
 func sleepWaitBackoff(ctx context.Context, backoff *time.Duration) bool {
@@ -699,7 +740,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			return false, writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
 				TimedOut: true,
 				Messages: []domain.Message{},
-			})
+			}, memberID, opts.AsName, opts.OnlyWake)
 		}
 
 		if de, ok := domain.AsError(err); ok {
@@ -750,7 +791,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			return writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
 				TimedOut: true,
 				Messages: []domain.Message{},
-			})
+			}, memberID, opts.AsName, opts.OnlyWake)
 		}
 
 		if memberID == "" {
@@ -812,7 +853,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 				return writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
 					TimedOut: true,
 					Messages: []domain.Message{},
-				})
+				}, memberID, opts.AsName, opts.OnlyWake)
 			}
 			remSec := int(rem.Seconds())
 			if remSec < 1 {
@@ -848,7 +889,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 					maxSeq = m.Seq
 				}
 			}
-			if err := writeWaitResult(opts.Stdout, bw, opts.Format, res); err != nil {
+			if err := writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake); err != nil {
 				return err
 			}
 			afterSeq = maxSeq
@@ -875,14 +916,23 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		}
 
 		if !opts.Follow {
-			if len(res.Messages) > 0 || res.RoomEvent != "" {
+			matchedAny := !opts.OnlyWake || opts.Format == "json"
+			if !matchedAny {
+				for _, m := range res.Messages {
+					if isWakeLine(classifyStreamMessage(m, memberID, opts.AsName)) {
+						matchedAny = true
+						break
+					}
+				}
+			}
+			if (len(res.Messages) > 0 && matchedAny) || res.RoomEvent != "" {
 				if len(res.Messages) == 0 && opts.Format == "json" {
-					return writeWaitResult(opts.Stdout, bw, opts.Format, res)
+					return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
 				}
 				return nil
 			}
 			if res.TimedOut && time.Until(deadline) < time.Second {
-				return writeWaitResult(opts.Stdout, bw, opts.Format, res)
+				return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
 			}
 		}
 	}

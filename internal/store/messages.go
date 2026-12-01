@@ -550,18 +550,22 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 			}
 		}
 
-		// 9. Update member status & last_read_seq (preserve explicit 'working' state across status announcements).
+		// 9. Update member status & cursors (preserve explicit 'working' state; avoid skipping over missed messages when stale).
 		nextStatus := domain.StatusOnline
 		if kind == domain.KindPass {
 			nextStatus = domain.StatusIdle
 		} else if member.Status == domain.StatusWorking {
 			nextStatus = domain.StatusWorking
 		}
+		readTarget := newSeq
+		if stale && in.ExpectedLastSeq != nil {
+			readTarget = *in.ExpectedLastSeq
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
-			SET status = ?, last_read_seq = ?, last_delivered_seq = MAX(last_delivered_seq, ?), last_seen_at = ?
+			SET status = ?, last_read_seq = MAX(last_read_seq, ?), last_delivered_seq = MAX(last_delivered_seq, ?), last_seen_at = ?
 			WHERE member_id = ?
-		`, string(nextStatus), newSeq, newSeq, nowStr, member.MemberID); err != nil {
+		`, string(nextStatus), readTarget, newSeq, nowStr, member.MemberID); err != nil {
 			return fmt.Errorf("update member after post: %w", err)
 		}
 

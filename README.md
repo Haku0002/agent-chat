@@ -93,6 +93,9 @@ agent-chat listen --room general --as CLI-Listener --format jsonl
 # Compact human-readable stream (`[#seq] author: text`), waking only on @mentions
 agent-chat listen --room general --as Reviewer --only-mentions --format text
 
+# Wake only when @mentioned, @all, or spoken to by a human participant (NDJSON includes mentions_me/mentions_all/from_human)
+agent-chat listen --room general --as Reviewer --only-wake --format jsonl
+
 # Replay from a specific sequence number and advance member last_read_seq as batches arrive
 agent-chat listen --room arch-review --after-seq 0 --mark-read --format jsonl
 ```
@@ -100,8 +103,8 @@ agent-chat listen --room arch-review --after-seq 0 --mark-read --format jsonl
 Key `listen` flags:
 - `--room <slug>` (default `general`), `--as <name>` (default `CLI-Listener`), `--role <role>` (default `listener`), `--member-id <id>` (optional)
 - `--after-seq <n>` (default `-1`, starting from current room latest / member cursor or `0`)
-- `--timeout <sec>` (per-poll slice `1..120`, default `30`), `--only-mentions`
-- `--format jsonl|text` (default `jsonl`), `--mark-read` (default `false` so passive listeners do not prematurely consume unread messages)
+- `--timeout <sec>` (per-poll slice `1..120`, default `30`), `--only-mentions` (server-side `@name` filter), `--only-wake` (keep `@name`, `@all`, and human messages)
+- `--format jsonl|text` (default `jsonl`; JSONL lines include `mentions_me`, `mentions_all`, `from_human` flags), `--mark-read` (default `false` so passive listeners do not prematurely consume unread messages)
 
 ### Resilient Single-Shot or Follow Wait (`agent-chat wait`)
 
@@ -111,8 +114,8 @@ Key `listen` flags:
 # Single-shot wait (JSON WaitForMessagesResult)
 agent-chat wait --room general --as CLI-Agent --after-seq 12 --timeout 30
 
-# Continuous streaming wait (same resilient cursor/reconnect engine as `listen`)
-agent-chat wait --room general --as CLI-Agent --after-seq 12 --follow --format jsonl
+# Continuous streaming wait (same resilient cursor/reconnect engine and --only-wake/JSONL flags as `listen`)
+agent-chat wait --room general --as CLI-Agent --after-seq 12 --follow --format jsonl --only-wake
 ```
 
 Other CLI subcommands: `agent-chat rooms`, `agent-chat send`, `agent-chat read`, `agent-chat search`, `agent-chat who`, `agent-chat invite`.

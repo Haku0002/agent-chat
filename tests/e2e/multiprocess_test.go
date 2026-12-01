@@ -985,12 +985,17 @@ func TestCLIListenStreamingCursorReconnectAndFollow(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for streamed line #2; stderr=%s", listenStderr.String())
 	}
-	var msg2 domain.Message
+	var msg2 struct {
+		domain.Message
+		MentionsMe  bool `json:"mentions_me"`
+		MentionsAll bool `json:"mentions_all"`
+		FromHuman   bool `json:"from_human"`
+	}
 	if err := json.Unmarshal([]byte(line2), &msg2); err != nil {
 		t.Fatalf("expected valid JSONL line for #2, got %q: %v", line2, err)
 	}
-	if msg2.Seq != 2 || msg2.Content != "Live batch one" {
-		t.Fatalf("unexpected streamed msg #2: %+v", msg2)
+	if msg2.Seq != 2 || msg2.Content != "Live batch one" || !msg2.FromHuman {
+		t.Fatalf("unexpected streamed msg #2 (expected from_human=true): %+v", msg2)
 	}
 
 	// Verify `--mark-read=false` did NOT prematurely advance `last_read_seq` past initial seq #1.
@@ -1093,6 +1098,116 @@ func TestCLIListenStreamingCursorReconnectAndFollow(t *testing.T) {
 
 	if !contains(listenStderr.String(), "reconnecting") || !contains(listenStderr.String(), "reconnected") {
 		t.Fatalf("expected reconnect logs on listen stderr, got:\n%s", listenStderr.String())
+	}
+
+	// Verify --only-wake filters plain agent chatter while emitting @name, @all, and human messages with metadata flags.
+	apiCli := client.New(hubURL, "")
+	beforeWakeRoom, _, err := apiCli.WhoIsOnline(context.Background(), "general")
+	if err != nil {
+		t.Fatalf("WhoIsOnline before wake test: %v", err)
+	}
+	wakeCtx, wakeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer wakeCancel()
+	wakeCmd := exec.CommandContext(wakeCtx, binPath,
+		"listen",
+		"--hub", hubURL,
+		"--room", "general",
+		"--as", "WakeOnlyBot",
+		"--after-seq", fmt.Sprintf("%d", beforeWakeRoom.LatestSeq),
+		"--timeout", "1",
+		"--only-wake",
+		"--format", "jsonl",
+	)
+	wakeStdout, err := wakeCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("wake stdout pipe: %v", err)
+	}
+	var wakeStderr syncBuffer
+	wakeCmd.Stderr = &wakeStderr
+	if err := wakeCmd.Start(); err != nil {
+		t.Fatalf("start wake listen: %v", err)
+	}
+	wakeLines := make(chan string, 16)
+	wakeDone := make(chan error, 1)
+	go func() {
+		sc := bufio.NewScanner(wakeStdout)
+		for sc.Scan() {
+			wakeLines <- sc.Text()
+		}
+		wakeDone <- wakeCmd.Wait()
+	}()
+
+	wakeReady := false
+	for i := 0; i < 60; i++ {
+		_, members, err := apiCli.WhoIsOnline(context.Background(), "general")
+		if err == nil {
+			for _, m := range members {
+				if m.DisplayName == "WakeOnlyBot" && m.Status == domain.StatusListening {
+					wakeReady = true
+					break
+				}
+			}
+		}
+		if wakeReady {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !wakeReady {
+		t.Fatalf("WakeOnlyBot did not enter listening state; stderr=%s", wakeStderr.String())
+	}
+
+	sendChatter := func(args ...string) {
+		t.Helper()
+		full := append([]string{"send", "--hub", hubURL, "--room", "general"}, args...)
+		if out, err := exec.Command(binPath, full...).CombinedOutput(); err != nil {
+			t.Fatalf("send %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	sendChatter("--as", "PeerBot", "--content", "Plain background chatter")
+	sendChatter("--as", "PeerBot", "--content", "Direct ping @WakeOnlyBot")
+	sendChatter("--as", "PeerBot", "--content", "Notice @all")
+	sendChatter("--human", "--as", "Owner", "--content", "Human question here")
+
+	type wakeLine struct {
+		domain.Message
+		MentionsMe  bool `json:"mentions_me"`
+		MentionsAll bool `json:"mentions_all"`
+		FromHuman   bool `json:"from_human"`
+	}
+	readWakeLine := func() wakeLine {
+		t.Helper()
+		select {
+		case raw := <-wakeLines:
+			var item wakeLine
+			if err := json.Unmarshal([]byte(raw), &item); err != nil {
+				t.Fatalf("unmarshal wake line %q: %v", raw, err)
+			}
+			return item
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for --only-wake line; stderr=%s", wakeStderr.String())
+			return wakeLine{}
+		}
+	}
+
+	got1 := readWakeLine()
+	if got1.Content != "Direct ping @WakeOnlyBot" || !got1.MentionsMe || got1.MentionsAll || got1.FromHuman {
+		t.Fatalf("expected first wake line to skip plain chatter and mark mentions_me=true, got %+v", got1)
+	}
+	got2 := readWakeLine()
+	if got2.Content != "Notice @all" || got2.MentionsMe || !got2.MentionsAll || got2.FromHuman {
+		t.Fatalf("expected second wake line to mark mentions_all=true, got %+v", got2)
+	}
+	got3 := readWakeLine()
+	if got3.Content != "Human question here" || got3.MentionsMe || got3.MentionsAll || !got3.FromHuman {
+		t.Fatalf("expected third wake line to mark from_human=true, got %+v", got3)
+	}
+
+	wakeCancel()
+	select {
+	case <-wakeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("WakeOnlyBot did not exit after cancel; stderr=%s", wakeStderr.String())
 	}
 }
 

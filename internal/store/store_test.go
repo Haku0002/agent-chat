@@ -852,6 +852,32 @@ func TestDeliveredVsReadCursorsAndMigration(t *testing.T) {
 		t.Fatalf("expected PostMessage to advance both cursors to 7, got read=%d delivered=%d", mAfterPost.LastReadSeq, mAfterPost.LastDeliveredSeq)
 	}
 
+	res8, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: sender.Member.MemberID,
+		Content:  "Unread peer message #8",
+	})
+	if err != nil || !res8.Posted || res8.CurrentSeq != 8 {
+		t.Fatalf("post #8: res=%+v err=%v", res8, err)
+	}
+	exp7 := int64(7)
+	res9, _, mStalePost, err := s.PostMessage(ctx, domain.PostMessageInput{
+		Room:            "general",
+		MemberID:        listener.Member.MemberID,
+		Content:         "Stale non-abort reply #9",
+		ExpectedLastSeq: &exp7,
+		AbortIfStale:    false,
+	})
+	if err != nil {
+		t.Fatalf("stale post #9: %v", err)
+	}
+	if !res9.Posted || !res9.Stale || res9.CurrentSeq != 9 || len(res9.MissedMessages) != 1 || res9.MissedMessages[0].Seq != 8 {
+		t.Fatalf("unexpected stale post #9 result: %+v", res9)
+	}
+	if mStalePost.LastReadSeq != 7 || mStalePost.LastDeliveredSeq != 9 {
+		t.Fatalf("expected stale non-abort PostMessage to keep last_read_seq=7 (at expected_last_seq) while last_delivered_seq=9, got read=%d delivered=%d", mStalePost.LastReadSeq, mStalePost.LastDeliveredSeq)
+	}
+
 	// Migration test: existing database with 'working' status check but missing last_delivered_seq.
 	migPath := filepath.Join(t.TempDir(), "migrate-delivered.db")
 	rawDB, err := sql.Open("sqlite", migPath+"?_pragma=foreign_keys(ON)")
