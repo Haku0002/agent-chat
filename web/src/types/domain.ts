@@ -183,6 +183,16 @@ function isMessage(v: unknown): v is Message {
   );
 }
 
+function isTypingEvent(v: unknown): v is TypingEvent {
+  return (
+    isRecord(v) &&
+    typeof v.room_slug === "string" &&
+    typeof v.member_id === "string" &&
+    typeof v.display_name === "string" &&
+    typeof v.typing === "boolean"
+  );
+}
+
 export function parseWSEvent(raw: unknown): WSEvent | null {
   if (!isRecord(raw) || typeof raw.type !== "string" || typeof raw.ts !== "string") {
     return null;
@@ -209,6 +219,8 @@ export function parseWSEvent(raw: unknown): WSEvent | null {
       return isMember(payload) ? { type: "member.updated", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "member.removed":
       return isMember(payload) ? { type: "member.removed", room_slug: roomSlug, ts: raw.ts, payload } : null;
+    case "member.typing":
+      return isTypingEvent(payload) ? { type: "member.typing", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "message.created":
       return isMessage(payload) ? { type: "message.created", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "message.updated":

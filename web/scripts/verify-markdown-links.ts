@@ -241,7 +241,23 @@ try {
     tc.check(html);
     console.log(`PASS: ${tc.name}`);
   }
-  console.log(`All ${cases.length} MarkdownRenderer bare-URL verification cases passed.`);
+  const domainMod = await server.ssrLoadModule("/src/types/domain.ts");
+  const parsedTyping = domainMod.parseWSEvent({
+    type: "member.typing",
+    room_slug: "general",
+    ts: "2026-12-01T13:00:00Z",
+    payload: {
+      room_slug: "general",
+      member_id: "human_general",
+      display_name: "Haku-主管不是主人",
+      is_human: true,
+      typing: true,
+      expires_at: "2026-12-01T13:00:06Z",
+    },
+  });
+  assert.ok(parsedTyping && parsedTyping.type === "member.typing" && parsedTyping.payload.typing === true);
+  console.log("PASS: parseWSEvent preserves member.typing events");
+  console.log(`All ${cases.length + 1} Web UI verification cases passed.`);
 } finally {
   await server.close();
 }
