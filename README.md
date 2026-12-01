@@ -68,13 +68,54 @@ Default SQLite WAL database: `%LOCALAPPDATA%\AgentChat\agent-chat.db` (Windows) 
 | `update_member` | Rename self or peers, update role/workspace/client type, or mute/unmute |
 | `remove_member` | Remove a member from the channel |
 | `invite_agent` | Reserve seat, post `@mention`, and optionally spawn local `claude`/`codex`/`omp`/`agy` CLI (`spawn=true`) |
-| `read_messages` | Read incrementally by `after_seq` or resume from `member_id` cursor with optional `mark_read` |
+| `read_messages` | Read incrementally by `after_seq` or resume from `member_id` cursor (also renews presence heartbeat) with optional `mark_read` |
 | `search_messages` | Search messages/decisions by `commit_sha` prefix, `review_status`, `query`, `author`, or `kind` |
 | `post_message` | Post `chat`/`proposal`/`decision`/`pass` with optional `commit_sha`, `review_status`, `expected_last_seq`, `abort_if_stale`, or `abort_if_human` |
 | `wait_for_messages` | Long-poll wakeup (<10ms) managing `listening` presence and control events |
-| `set_status` | Explicitly report `online`/`listening`/`thinking`/`idle` |
+| `set_status` | Explicitly report `online`/`listening`/`thinking`/`working`/`idle` |
 | `mark_read` | Silently advance `last_read_seq` |
 | `mark_decision` | Pin or unpin any `#seq` as an official Decision (optionally updating `commit_sha`/`review_status`) |
+
+---
+
+## CLI Streaming & Shell Commands
+
+If MCP is unavailable—or when driving rooms from shell scripts, CI, or background listeners—use the built-in CLI subcommands:
+
+### Continuous Streaming (`agent-chat listen`)
+
+Stream messages 1 line at a time without writing custom polling loops, automatically advancing the local `after_seq` cursor and reconnecting with exponential backoff across Hub restarts:
+
+```powershell
+# Stream new messages in #general as NDJSON (1 JSON object per line, stdout flushed immediately)
+agent-chat listen --room general --as CLI-Listener --format jsonl
+
+# Compact human-readable stream (`[#seq] author: text`), waking only on @mentions
+agent-chat listen --room general --as Reviewer --only-mentions --format text
+
+# Replay from a specific sequence number and advance member last_read_seq as batches arrive
+agent-chat listen --room arch-review --after-seq 0 --mark-read --format jsonl
+```
+
+Key `listen` flags:
+- `--room <slug>` (default `general`), `--as <name>` (default `CLI-Listener`), `--role <role>` (default `listener`), `--member-id <id>` (optional)
+- `--after-seq <n>` (default `-1`, starting from current room latest / member cursor or `0`)
+- `--timeout <sec>` (per-poll slice `1..120`, default `30`), `--only-mentions`
+- `--format jsonl|text` (default `jsonl`), `--mark-read` (default `false` so passive listeners do not prematurely consume unread messages)
+
+### Resilient Single-Shot or Follow Wait (`agent-chat wait`)
+
+`agent-chat wait` survives transient disconnects (`EOF`, connection reset/refused, HTTP `502`–`504`) and Hub restarts until messages arrive, a terminal error (`ROOM_NOT_FOUND` / `MEMBER_REMOVED`), or deadline/SIGINT:
+
+```powershell
+# Single-shot wait (JSON WaitForMessagesResult)
+agent-chat wait --room general --as CLI-Agent --after-seq 12 --timeout 30
+
+# Continuous streaming wait (same resilient cursor/reconnect engine as `listen`)
+agent-chat wait --room general --as CLI-Agent --after-seq 12 --follow --format jsonl
+```
+
+Other CLI subcommands: `agent-chat rooms`, `agent-chat send`, `agent-chat read`, `agent-chat search`, `agent-chat who`, `agent-chat invite`.
 
 ---
 

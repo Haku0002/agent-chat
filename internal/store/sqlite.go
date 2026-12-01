@@ -52,11 +52,12 @@ CREATE TABLE IF NOT EXISTS members (
     conversation_ref TEXT NOT NULL DEFAULT '',
     workspace        TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL DEFAULT 'online'
-                     CHECK (status IN ('online', 'listening', 'thinking', 'idle', 'offline')),
-    muted            INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
-    removed          INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
-    last_read_seq    INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
-    mcp_session_id   TEXT NOT NULL DEFAULT '',
+                     CHECK (status IN ('online', 'listening', 'thinking', 'working', 'idle', 'offline')),
+    muted              INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+    removed            INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
+    last_read_seq      INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+    last_delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_delivered_seq >= 0),
+    mcp_session_id     TEXT NOT NULL DEFAULT '',
     joined_at        TEXT NOT NULL,
     last_seen_at     TEXT NOT NULL
 );
@@ -93,12 +94,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_room_decision
     ON messages(room_slug, is_decision) WHERE is_decision = 1;
 `
 
-func migrateColumns(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(messages)`)
+func tableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, tableName))
 	if err != nil {
-		return fmt.Errorf("inspect messages columns: %w", err)
+		return nil, err
 	}
-	existing := make(map[string]bool)
+	defer rows.Close()
+
+	cols := make(map[string]bool)
 	for rows.Next() {
 		var (
 			cid       int
@@ -109,12 +112,18 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 			pk        int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			rows.Close()
-			return err
+			return nil, err
 		}
-		existing[name] = true
+		cols[name] = true
 	}
-	rows.Close()
+	return cols, rows.Err()
+}
+
+func migrateColumns(ctx context.Context, db *sql.DB) error {
+	existing, err := tableColumns(ctx, db, "messages")
+	if err != nil {
+		return fmt.Errorf("inspect messages columns: %w", err)
+	}
 
 	if !existing["commit_sha"] {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -130,33 +139,123 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create commit index: %w", err)
 	}
 
-	roomRows, err := db.QueryContext(ctx, `PRAGMA table_info(rooms)`)
+	roomCols, err := tableColumns(ctx, db, "rooms")
 	if err != nil {
 		return fmt.Errorf("inspect rooms columns: %w", err)
 	}
-	roomCols := make(map[string]bool)
-	for roomRows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := roomRows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			roomRows.Close()
-			return err
-		}
-		roomCols[name] = true
-	}
-	roomRows.Close()
 	if !roomCols["archived"] {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE rooms ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))`); err != nil {
 			return fmt.Errorf("add archived column: %w", err)
 		}
 	}
+
+	memberCols, err := tableColumns(ctx, db, "members")
+	if err != nil {
+		return fmt.Errorf("inspect members columns: %w", err)
+	}
+	if !memberCols["last_delivered_seq"] {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin add last_delivered_seq tx: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE members ADD COLUMN last_delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_delivered_seq >= 0)`); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("add last_delivered_seq column: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE members SET last_delivered_seq = last_read_seq`); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("backfill last_delivered_seq: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit last_delivered_seq migration: %w", err)
+		}
+	}
+
+	// Ensure existing databases allow status='working' in members.status CHECK constraint.
+	var membersDDL sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='members'`).Scan(&membersDDL); err != nil {
+		return fmt.Errorf("inspect members DDL: %w", err)
+	}
+	if membersDDL.Valid && !strings.Contains(membersDDL.String, "'working'") {
+		if err := migrateMembersWorkingStatus(ctx, db); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func migrateMembersWorkingStatus(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration conn: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable fk for members migration: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin members migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE members_new (
+			member_id          TEXT PRIMARY KEY,
+			room_slug          TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+			agent_id           TEXT NOT NULL,
+			display_name       TEXT NOT NULL,
+			is_human           INTEGER NOT NULL DEFAULT 0 CHECK (is_human IN (0, 1)),
+			role               TEXT NOT NULL DEFAULT '',
+			client_type        TEXT NOT NULL DEFAULT 'unknown',
+			conversation_ref   TEXT NOT NULL DEFAULT '',
+			workspace          TEXT NOT NULL DEFAULT '',
+			status             TEXT NOT NULL DEFAULT 'online'
+			                   CHECK (status IN ('online', 'listening', 'thinking', 'working', 'idle', 'offline')),
+			muted              INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+			removed            INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
+			last_read_seq      INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+			last_delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_delivered_seq >= 0),
+			mcp_session_id     TEXT NOT NULL DEFAULT '',
+			joined_at          TEXT NOT NULL,
+			last_seen_at       TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("create members_new: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO members_new (
+			member_id, room_slug, agent_id, display_name, is_human, role, client_type,
+			conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+			mcp_session_id, joined_at, last_seen_at
+		)
+		SELECT
+			member_id, room_slug, agent_id, display_name, is_human, role, client_type,
+			conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+			mcp_session_id, joined_at, last_seen_at
+		FROM members
+	`); err != nil {
+		return fmt.Errorf("copy members rows: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE members`); err != nil {
+		return fmt.Errorf("drop old members table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE members_new RENAME TO members`); err != nil {
+		return fmt.Errorf("rename members_new: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_members_room_active ON members(room_slug, removed);
+		CREATE INDEX IF NOT EXISTS idx_members_rebind ON members(room_slug, agent_id, conversation_ref);
+		CREATE INDEX IF NOT EXISTS idx_members_session ON members(mcp_session_id) WHERE mcp_session_id != '';
+	`); err != nil {
+		return fmt.Errorf("recreate members indexes: %w", err)
+	}
+	return tx.Commit()
 }
 
 func buildSQLiteDSN(dbPath string, readOnly bool) string {

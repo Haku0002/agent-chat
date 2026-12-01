@@ -1,4 +1,4 @@
-export type MemberStatus = "online" | "listening" | "thinking" | "idle" | "offline";
+export type MemberStatus = "online" | "listening" | "thinking" | "working" | "idle" | "offline";
 
 export type MessageKind = "chat" | "proposal" | "decision" | "pass" | "system";
 
@@ -48,6 +48,7 @@ export interface Member {
   muted: boolean;
   removed: boolean;
   last_read_seq: number;
+  last_delivered_seq?: number;
   joined_at: string;
   last_seen_at: string;
 }

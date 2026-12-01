@@ -12,6 +12,7 @@ try {
         npm install --no-audit --no-fund
     }
     npm run build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }
@@ -22,6 +23,7 @@ try {
     $env:CGO_ENABLED = "0"
     $outExe = Join-Path $Root "agent-chat.exe"
     go build -trimpath -ldflags="-s -w" -o $outExe ./cmd/agent-chat
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $sizeMB = [Math]::Round((Get-Item $outExe).Length / 1MB, 2)
     Write-Host "==> Done! agent-chat.exe ($sizeMB MB)" -ForegroundColor Green
     if ($Install) {

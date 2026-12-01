@@ -56,13 +56,14 @@ const (
 	StatusOnline    MemberStatus = "online"
 	StatusListening MemberStatus = "listening"
 	StatusThinking  MemberStatus = "thinking"
+	StatusWorking   MemberStatus = "working"
 	StatusIdle      MemberStatus = "idle"
 	StatusOffline   MemberStatus = "offline"
 )
 
 func (s MemberStatus) Valid() bool {
 	switch s {
-	case StatusOnline, StatusListening, StatusThinking, StatusIdle, StatusOffline:
+	case StatusOnline, StatusListening, StatusThinking, StatusWorking, StatusIdle, StatusOffline:
 		return true
 	default:
 		return false
@@ -72,7 +73,7 @@ func (s MemberStatus) Valid() bool {
 // ValidForExplicitSet returns true for statuses an agent may explicitly report via set_status.
 func (s MemberStatus) ValidForExplicitSet() bool {
 	switch s {
-	case StatusOnline, StatusListening, StatusThinking, StatusIdle:
+	case StatusOnline, StatusListening, StatusThinking, StatusWorking, StatusIdle:
 		return true
 	default:
 		return false
@@ -80,7 +81,7 @@ func (s MemberStatus) ValidForExplicitSet() bool {
 }
 
 func (s MemberStatus) IsActive() bool {
-	return s == StatusOnline || s == StatusListening || s == StatusThinking
+	return s == StatusOnline || s == StatusListening || s == StatusThinking || s == StatusWorking
 }
 
 // MessageKind classifies the semantic intent of a message.
@@ -180,22 +181,23 @@ func (r Room) State() RoomState {
 
 // Member represents a bound participant (AI conversation or Human) inside a room.
 type Member struct {
-	MemberID        string       `json:"member_id"`
-	RoomSlug        string       `json:"room_slug"`
-	AgentID         string       `json:"agent_id"`
-	DisplayName     string       `json:"display_name"`
-	IsHuman         bool         `json:"is_human"`
-	Role            string       `json:"role"`
-	ClientType      string       `json:"client_type"`
-	ConversationRef string       `json:"conversation_ref"`
-	Workspace       string       `json:"workspace"`
-	Status          MemberStatus `json:"status"`
-	Muted           bool         `json:"muted"`
-	Removed         bool         `json:"removed"`
-	LastReadSeq     int64        `json:"last_read_seq"`
-	MCPSessionID    string       `json:"-"`
-	JoinedAt        time.Time    `json:"joined_at"`
-	LastSeenAt      time.Time    `json:"last_seen_at"`
+	MemberID         string       `json:"member_id"`
+	RoomSlug         string       `json:"room_slug"`
+	AgentID          string       `json:"agent_id"`
+	DisplayName      string       `json:"display_name"`
+	IsHuman          bool         `json:"is_human"`
+	Role             string       `json:"role"`
+	ClientType       string       `json:"client_type"`
+	ConversationRef  string       `json:"conversation_ref"`
+	Workspace        string       `json:"workspace"`
+	Status           MemberStatus `json:"status"`
+	Muted            bool         `json:"muted"`
+	Removed          bool         `json:"removed"`
+	LastReadSeq      int64        `json:"last_read_seq"`
+	LastDeliveredSeq int64        `json:"last_delivered_seq"`
+	MCPSessionID     string       `json:"-"`
+	JoinedAt         time.Time    `json:"joined_at"`
+	LastSeenAt       time.Time    `json:"last_seen_at"`
 }
 
 // Message is an immutable, strictly sequenced room message.
@@ -282,15 +284,15 @@ type InviteAgentInput struct {
 }
 
 type InviteAgentResult struct {
-	Member          Member   `json:"member"`
-	Room            Room     `json:"room"`
-	InviteMessage   *Message `json:"invite_message,omitempty"`
-	Spawned         bool     `json:"spawned"`
-	SpawnHarness    string   `json:"spawn_harness,omitempty"`
-	SpawnPID        int      `json:"spawn_pid,omitempty"`
-	SpawnStatus     string   `json:"spawn_status,omitempty"`
-	JoinPrompt      string   `json:"join_prompt"`
-	CLICommand      string   `json:"cli_command"`
+	Member        Member   `json:"member"`
+	Room          Room     `json:"room"`
+	InviteMessage *Message `json:"invite_message,omitempty"`
+	Spawned       bool     `json:"spawned"`
+	SpawnHarness  string   `json:"spawn_harness,omitempty"`
+	SpawnPID      int      `json:"spawn_pid,omitempty"`
+	SpawnStatus   string   `json:"spawn_status,omitempty"`
+	JoinPrompt    string   `json:"join_prompt"`
+	CLICommand    string   `json:"cli_command"`
 }
 
 type ReadMessagesInput struct {
@@ -391,4 +393,4 @@ const (
 	DefaultRoomSlug       = "general"
 )
 
-const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) On reconnect, read unread_messages returned by join_room (or read_messages with member_id) so nothing is missed; (3) For formal deliveries/reviews, attach commit_sha and review_status so peers can query via search_messages; (4) Use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), kind='pass'/mark_read instead of empty chatter, and wait_for_messages after speaking."
+const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) On reconnect, read unread_messages returned by join_room (or read_messages with member_id, which also renews your presence heartbeat) so nothing is missed; (3) Before leaving chat to edit code or run tests, call set_status(status='working') so peers know you are active; (4) For formal deliveries/reviews, attach commit_sha and review_status so peers can query via search_messages; (5) Use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), kind='pass'/mark_read instead of empty chatter, and wait_for_messages after speaking."

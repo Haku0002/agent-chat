@@ -227,3 +227,157 @@ func TestOnlyMentionsAndControlEventsAndCancelCleanup(t *testing.T) {
 		t.Fatalf("expected 0 active waiters after cancel, got %d", svc.Broker().ActiveWaiterCount())
 	}
 }
+
+func findMember(t *testing.T, svc *hub.Service, room, memberID string) domain.Member {
+	t.Helper()
+	_, members, err := svc.WhoIsOnline(context.Background(), room)
+	if err != nil {
+		t.Fatalf("who is online: %v", err)
+	}
+	for _, m := range members {
+		if m.MemberID == memberID {
+			return m
+		}
+	}
+	t.Fatalf("member %s not found in %s", memberID, room)
+	return domain.Member{}
+}
+
+func TestWaitForMessagesAdvancesDeliveredWithoutRead(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t)
+
+	a1, err := svc.JoinRoom(ctx, domain.JoinRoomInput{Room: "general", AgentName: "Claude", ConversationRef: "c1"})
+	if err != nil {
+		t.Fatalf("join a1: %v", err)
+	}
+	a2, err := svc.JoinRoom(ctx, domain.JoinRoomInput{Room: "general", AgentName: "Codex", ConversationRef: "c2"})
+	if err != nil {
+		t.Fatalf("join a2: %v", err)
+	}
+
+	// 1. Fast-path WaitForMessages when message #1 already exists:
+	//    advances last_delivered_seq to 1 WITHOUT advancing last_read_seq (stays 0).
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: a1.Member.MemberID,
+		Content:  "Message #1 before wait",
+	}); err != nil {
+		t.Fatalf("post #1: %v", err)
+	}
+
+	fastRes, err := svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
+		Room:       "general",
+		MemberID:   a2.Member.MemberID,
+		AfterSeq:   0,
+		TimeoutSec: 2,
+	})
+	if err != nil || fastRes.TimedOut || len(fastRes.Messages) != 1 || fastRes.Messages[0].Seq != 1 {
+		t.Fatalf("unexpected fast-path wait result: %+v err=%v", fastRes, err)
+	}
+	mAfterFast := findMember(t, svc, "general", a2.Member.MemberID)
+	if mAfterFast.LastDeliveredSeq != 1 || mAfterFast.LastReadSeq != 0 {
+		t.Fatalf("fast-path wait should set delivered=1 and keep read=0, got delivered=%d read=%d", mAfterFast.LastDeliveredSeq, mAfterFast.LastReadSeq)
+	}
+
+	// 2. Blocking WaitForMessages wakeup when message #2 arrives:
+	//    advances last_delivered_seq to 2 WITHOUT advancing last_read_seq (still 0).
+	waitDone := make(chan domain.WaitForMessagesResult, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		res, err := svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
+			Room:       "general",
+			MemberID:   a2.Member.MemberID,
+			AfterSeq:   1,
+			TimeoutSec: 5,
+		})
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		waitDone <- res
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.Broker().ActiveWaiterCount() == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.Broker().ActiveWaiterCount() != 1 {
+		t.Fatalf("expected 1 active waiter")
+	}
+
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: a1.Member.MemberID,
+		Content:  "Message #2 during wait",
+	}); err != nil {
+		t.Fatalf("post #2: %v", err)
+	}
+
+	select {
+	case err := <-waitErr:
+		t.Fatalf("blocking wait failed: %v", err)
+	case blockRes := <-waitDone:
+		if blockRes.TimedOut || len(blockRes.Messages) != 1 || blockRes.Messages[0].Seq != 2 {
+			t.Fatalf("unexpected blocking wait result: %+v", blockRes)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for blocking wait result")
+	}
+
+	mAfterBlock := findMember(t, svc, "general", a2.Member.MemberID)
+	if mAfterBlock.LastDeliveredSeq != 2 || mAfterBlock.LastReadSeq != 0 {
+		t.Fatalf("blocking wait should set delivered=2 and keep read=0, got delivered=%d read=%d", mAfterBlock.LastDeliveredSeq, mAfterBlock.LastReadSeq)
+	}
+
+	// 3. Messages delivered only to listener still appear unread in read_messages(member_id=...) and join_room reconnect.
+	unreadRead, err := svc.ReadMessages(ctx, domain.ReadMessagesInput{
+		Room:            "general",
+		MemberID:        a2.Member.MemberID,
+		UseMemberCursor: true,
+		MarkRead:        false,
+	})
+	if err != nil || unreadRead.AfterSeq != 0 || unreadRead.LastReadSeq != 0 || len(unreadRead.Messages) != 2 {
+		t.Fatalf("expected unread [#1,#2] from last_read_seq=0, got %+v err=%v", unreadRead, err)
+	}
+	rejoin, err := svc.JoinRoom(ctx, domain.JoinRoomInput{Room: "general", AgentName: "Codex", ConversationRef: "c2"})
+	if err != nil {
+		t.Fatalf("rejoin a2: %v", err)
+	}
+	if rejoin.PreviousLastReadSeq != 0 || rejoin.UnreadCount != 2 || len(rejoin.UnreadMessages) != 2 {
+		t.Fatalf("expected reconnect unread_messages=[#1,#2], got %+v", rejoin)
+	}
+
+	// 4. read_messages(mark_read=true) and MarkRead advance last_read_seq and keep last_delivered_seq >= last_read_seq.
+	readMark, err := svc.ReadMessages(ctx, domain.ReadMessagesInput{
+		Room:            "general",
+		MemberID:        a2.Member.MemberID,
+		UseMemberCursor: true,
+		MarkRead:        true,
+	})
+	if err != nil || readMark.LastReadSeq != 2 || len(readMark.Messages) != 2 {
+		t.Fatalf("expected read_messages(mark_read=true) to advance last_read_seq=2, got %+v err=%v", readMark, err)
+	}
+	mAfterMark := findMember(t, svc, "general", a2.Member.MemberID)
+	if mAfterMark.LastReadSeq != 2 || mAfterMark.LastDeliveredSeq != 2 {
+		t.Fatalf("expected read=2 delivered=2, got read=%d delivered=%d", mAfterMark.LastReadSeq, mAfterMark.LastDeliveredSeq)
+	}
+
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: a1.Member.MemberID,
+		Content:  "Message #3 for explicit MarkRead",
+	}); err != nil {
+		t.Fatalf("post #3: %v", err)
+	}
+	marked, err := svc.MarkRead(ctx, "general", a2.Member.MemberID, 3)
+	if err != nil {
+		t.Fatalf("mark read 3: %v", err)
+	}
+	if marked.LastReadSeq != 3 || marked.LastDeliveredSeq != 3 {
+		t.Fatalf("expected MarkRead(3) to set read=3 delivered=3, got read=%d delivered=%d", marked.LastReadSeq, marked.LastDeliveredSeq)
+	}
+}

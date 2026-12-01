@@ -455,7 +455,7 @@ button:disabled {
 
 .member-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
 
@@ -482,6 +482,7 @@ button:disabled {
   border: 2px solid var(--room-surface);
 }
 .status-dot.listening { background: var(--signal-listening); box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22); }
+.status-dot.working { background: var(--signal-accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22); }
 .status-dot.thinking { background: var(--signal-thinking); box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25); }
 .status-dot.online { background: var(--signal-online); }
 .status-dot.idle { background: var(--signal-idle); }
@@ -492,10 +493,20 @@ button:disabled {
   flex: 1;
 }
 
+.member-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
 .member-name-row {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  flex: 1;
 }
 
 .member-name {
@@ -509,10 +520,28 @@ button:disabled {
 
 .member-sub {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
   font-size: 11px;
   color: var(--ink-tertiary);
+}
+
+.member-role {
+  min-width: 0;
+  flex: 1;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.member-status-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .member-status-label {
@@ -521,6 +550,7 @@ button:disabled {
   font-size: 10.5px;
 }
 .member-status-label.listening { color: var(--signal-listening); }
+.member-status-label.working { color: var(--signal-accent); }
 .member-status-label.thinking { color: var(--signal-thinking); }
 .member-status-label.online { color: var(--signal-online); }
 

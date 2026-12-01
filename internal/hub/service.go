@@ -24,8 +24,27 @@ type Service struct {
 	waiterMu     sync.Mutex
 	waiterCounts map[string]int
 
+	sessionMu              sync.RWMutex
+	activeSessionsProvider func() map[string]bool
+
 	idleAfter    time.Duration
 	offlineAfter time.Duration
+}
+
+func (s *Service) SetActiveSessionsProvider(fn func() map[string]bool) {
+	s.sessionMu.Lock()
+	s.activeSessionsProvider = fn
+	s.sessionMu.Unlock()
+}
+
+func (s *Service) snapshotActiveSessions() map[string]bool {
+	s.sessionMu.RLock()
+	fn := s.activeSessionsProvider
+	s.sessionMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 func (s *Service) SetRuntimeInfo(hubURL, exePath string) {
@@ -87,7 +106,8 @@ func (s *Service) StartPresenceReaper(ctx context.Context, interval time.Duratio
 
 func (s *Service) reapOnce(ctx context.Context) {
 	active := s.snapshotActiveWaiters()
-	changed, err := s.store.ReapStaleMembers(ctx, active, s.idleAfter, s.offlineAfter)
+	sessions := s.snapshotActiveSessions()
+	changed, err := s.store.ReapStaleMembers(ctx, active, sessions, s.idleAfter, s.offlineAfter)
 	if err != nil || len(changed) == 0 {
 		return
 	}
@@ -345,7 +365,7 @@ func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status d
 		return domain.Member{}, domain.NewError(
 			domain.ErrInvalidArgument,
 			"invalid status: "+string(status),
-			"Allowed values: online, listening, thinking, idle",
+			"Allowed values: online, listening, thinking, working, idle",
 		)
 	}
 	m, changed, err := s.store.SetMemberStatus(ctx, slug, memberID, status)
@@ -359,6 +379,19 @@ func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status d
 		}
 	}
 	return m, nil
+}
+
+func (s *Service) TouchMember(ctx context.Context, slug, memberID, sessionID string) {
+	if strings.TrimSpace(memberID) == "" || strings.TrimSpace(slug) == "" {
+		return
+	}
+	m, statusChanged, err := s.store.TouchMember(ctx, slug, memberID, sessionID)
+	if err == nil && statusChanged {
+		s.emit("member.updated", m.RoomSlug, m)
+		if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
+			s.emit("room.updated", r.Slug, r)
+		}
+	}
 }
 
 func (s *Service) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq int64) (domain.Member, error) {
@@ -390,7 +423,14 @@ func (s *Service) DisconnectMCPSession(ctx context.Context, sessionID string) {
 // --- Messages & Real-time Wait ---
 
 func (s *Service) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (domain.ReadMessagesResult, error) {
-	return s.store.ReadMessages(ctx, in)
+	res, err := s.store.ReadMessages(ctx, in)
+	if err != nil {
+		return domain.ReadMessagesResult{}, err
+	}
+	if strings.TrimSpace(in.MemberID) != "" {
+		s.TouchMember(ctx, in.Room, in.MemberID, "")
+	}
+	return res, nil
 }
 
 func (s *Service) SearchMessages(ctx context.Context, in domain.SearchMessagesInput) (domain.SearchMessagesResult, error) {
@@ -465,6 +505,18 @@ func (s *Service) ExportRoomMarkdown(ctx context.Context, slug string) (string, 
 	return s.store.ExportRoomMarkdown(ctx, slug)
 }
 
+func (s *Service) advanceDeliveredOnWait(ctx context.Context, slug string, member *domain.Member, afterSeq int64, msgs []domain.Message) {
+	target := afterSeq
+	if n := len(msgs); n > 0 && msgs[n-1].Seq > target {
+		target = msgs[n-1].Seq
+	}
+	if target > member.LastDeliveredSeq {
+		if updated, err := s.store.MarkDelivered(ctx, slug, member.MemberID, target); err == nil {
+			*member = updated
+		}
+	}
+}
+
 // WaitForMessages implements race-free, context-cancellable long-polling wakeup (< 10ms)
 // with coalesced listening presence management and zero goroutine leaks.
 func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessagesInput) (domain.WaitForMessagesResult, error) {
@@ -494,11 +546,7 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 		return domain.WaitForMessagesResult{}, err
 	}
 	if len(msgs) > 0 {
-		if in.AfterSeq > member.LastReadSeq {
-			if _, err := s.store.MarkRead(ctx, slug, member.MemberID, in.AfterSeq); err != nil {
-				// Best effort cursor update.
-			}
-		}
+		s.advanceDeliveredOnWait(ctx, slug, &member, in.AfterSeq, msgs)
 		return domain.WaitForMessagesResult{
 			TimedOut:  false,
 			Messages:  msgs,
@@ -578,6 +626,9 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 				if err != nil {
 					return domain.WaitForMessagesResult{}, err
 				}
+				if len(msgs) > 0 {
+					s.advanceDeliveredOnWait(ctx, slug, &member, in.AfterSeq, msgs)
+				}
 				return domain.WaitForMessagesResult{
 					TimedOut:  false,
 					Messages:  msgs,
@@ -598,6 +649,7 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 				return domain.WaitForMessagesResult{}, err
 			}
 			if len(msgs) > 0 {
+				s.advanceDeliveredOnWait(ctx, slug, &member, in.AfterSeq, msgs)
 				return domain.WaitForMessagesResult{
 					TimedOut:  false,
 					Messages:  msgs,

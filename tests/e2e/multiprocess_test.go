@@ -2,22 +2,26 @@ package e2e_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/agent-chat/agent-chat/internal/bridge"
+	"github.com/agent-chat/agent-chat/internal/client"
 	"github.com/agent-chat/agent-chat/internal/domain"
 	"github.com/agent-chat/agent-chat/internal/mcpserver"
 )
@@ -638,15 +642,22 @@ drain1:
 		t.Fatalf("expected rebind to %s, got %s", j1.Member.MemberID, j2.Member.MemberID)
 	}
 
-	// Give background SSE reconnect + resubscribe a brief moment to settle, then drain join notif.
+	// Give background SSE reconnect + resubscribe a brief moment to settle, then verify tools/list_changed & drain join notif.
 	time.Sleep(150 * time.Millisecond)
+	var gotToolsChanged bool
 drain2:
 	for {
 		select {
-		case <-survivor.notifications:
+		case n := <-survivor.notifications:
+			if n.Method == "notifications/tools/list_changed" {
+				gotToolsChanged = true
+			}
 		default:
 			break drain2
 		}
+	}
+	if !gotToolsChanged {
+		t.Fatalf("expected notifications/tools/list_changed after Hub restart reconnect")
 	}
 
 	// Send a message via CLI -> survivor must receive notifications/resources/updated over reconnected SSE!
@@ -835,6 +846,430 @@ func TestAIAdminAutonomyAndFastColdStartHandshake(t *testing.T) {
 	_, isErr = cli.CallTool("delete_room", map[string]any{"room": "ai-hq"})
 	if isErr {
 		t.Fatalf("delete_room failed")
+	}
+}
+
+func waitForMemberStatus(t *testing.T, binPath, hubURL, room, agentName string, want domain.MemberStatus) domain.Member {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command(binPath, "who", "--hub", hubURL, "--room", room).CombinedOutput()
+		if err == nil {
+			var payload struct {
+				Members []domain.Member `json:"members"`
+			}
+			if json.Unmarshal(out, &payload) == nil {
+				for _, m := range payload.Members {
+					if strings.EqualFold(m.DisplayName, agentName) && !m.Removed {
+						if want == "" || m.Status == want {
+							return m
+						}
+					}
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s in #%s with status %q", agentName, room, want)
+	return domain.Member{}
+}
+
+func TestCLIWaitResilientReconnectAcrossHubRestart(t *testing.T) {
+	binPath := buildBinary(t)
+	dbPath := filepath.Join(t.TempDir(), "wait-reconnect.db")
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	hub1, hubURL := startHubProcess(t, binPath, addr, dbPath)
+	defer func() { stopProcess(hub1) }()
+
+	// Terminal error (ROOM_NOT_FOUND) must fail fast without endless backoff retries.
+	missingOut, missingErr := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "no-such-room", "--timeout", "10").CombinedOutput()
+	if missingErr == nil || !contains(string(missingOut), "ROOM_NOT_FOUND") {
+		t.Fatalf("expected fast ROOM_NOT_FOUND failure, err=%v out=%s", missingErr, string(missingOut))
+	}
+
+	// Start single-shot `agent-chat wait` and let it enter listening state on Hub #1.
+	waitCmd := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--as", "ResilientWaiter", "--after-seq", "0", "--timeout", "20")
+	var waitStdout, waitStderr bytes.Buffer
+	waitCmd.Stdout = &waitStdout
+	waitCmd.Stderr = &waitStderr
+	if err := waitCmd.Start(); err != nil {
+		t.Fatalf("start wait: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(waitCmd) })
+
+	waitForMemberStatus(t, binPath, hubURL, "general", "ResilientWaiter", domain.StatusListening)
+
+	// Kill Hub #1 mid-wait; `wait` must stay alive, log reconnect to stderr (never stdout), and retry.
+	stopProcess(hub1)
+	hub1 = nil
+	time.Sleep(400 * time.Millisecond)
+
+	// Restart Hub #2 on the same addr + DB and send a message.
+	hub2, _ := startHubProcess(t, binPath, addr, dbPath)
+	defer stopProcess(hub2)
+
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Arrived after restart").CombinedOutput(); err != nil {
+		t.Fatalf("send after restart failed: %v\n%s", err, string(out))
+	}
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- waitCmd.Wait()
+	}()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("wait exited with error: %v\nstdout=%s\nstderr=%s", err, waitStdout.String(), waitStderr.String())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("wait did not complete after Hub restart\nstdout=%s\nstderr=%s", waitStdout.String(), waitStderr.String())
+	}
+
+	var res domain.WaitForMessagesResult
+	if err := json.Unmarshal(waitStdout.Bytes(), &res); err != nil {
+		t.Fatalf("wait stdout was corrupted (invalid JSON): %v\nstdout=%s\nstderr=%s", err, waitStdout.String(), waitStderr.String())
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Seq != 1 || res.Messages[0].Content != "Arrived after restart" {
+		t.Fatalf("unexpected wait result: %+v", res)
+	}
+	if !contains(waitStderr.String(), "reconnecting") || !contains(waitStderr.String(), "reconnected") {
+		t.Fatalf("expected reconnect logs on stderr, got:\n%s", waitStderr.String())
+	}
+}
+
+func TestCLIListenStreamingCursorReconnectAndFollow(t *testing.T) {
+	binPath := buildBinary(t)
+	dbPath := filepath.Join(t.TempDir(), "listen-stream.db")
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	hub1, hubURL := startHubProcess(t, binPath, addr, dbPath)
+	defer func() { stopProcess(hub1) }()
+
+	// Seed msg #1 before `listen` starts; default `--after-seq -1` must start from latest (#1) without replaying it.
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Before listen").CombinedOutput(); err != nil {
+		t.Fatalf("seed send failed: %v\n%s", err, string(out))
+	}
+
+	listenCmd := exec.Command(binPath, "listen", "--hub", hubURL, "--room", "general", "--as", "StreamBot", "--timeout", "5", "--format", "jsonl")
+	stdoutPipe, err := listenCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("listen stdout pipe: %v", err)
+	}
+	var listenStderr syncBuffer
+	listenCmd.Stderr = &listenStderr
+	if err := listenCmd.Start(); err != nil {
+		t.Fatalf("start listen: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(listenCmd) })
+
+	linesCh := make(chan string, 16)
+	listenDone := make(chan error, 1)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			linesCh <- sc.Text()
+		}
+		listenDone <- listenCmd.Wait()
+	}()
+
+	botMember := waitForMemberStatus(t, binPath, hubURL, "general", "StreamBot", domain.StatusListening)
+
+	// Send msg #2 -> must stream immediately as 1 JSON line, without exiting or advancing last_read_seq!
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Live batch one").CombinedOutput(); err != nil {
+		t.Fatalf("send #2 failed: %v\n%s", err, string(out))
+	}
+	var line2 string
+	select {
+	case line2 = <-linesCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for streamed line #2; stderr=%s", listenStderr.String())
+	}
+	var msg2 domain.Message
+	if err := json.Unmarshal([]byte(line2), &msg2); err != nil {
+		t.Fatalf("expected valid JSONL line for #2, got %q: %v", line2, err)
+	}
+	if msg2.Seq != 2 || msg2.Content != "Live batch one" {
+		t.Fatalf("unexpected streamed msg #2: %+v", msg2)
+	}
+
+	// Verify `--mark-read=false` did NOT prematurely advance `last_read_seq` past initial seq #1.
+	botAfter2 := waitForMemberStatus(t, binPath, hubURL, "general", "StreamBot", "")
+	if botAfter2.LastReadSeq != 1 {
+		t.Fatalf("expected StreamBot last_read_seq to stay at 1 with --mark-read=false, got %d", botAfter2.LastReadSeq)
+	}
+
+	// Kill Hub #1 and restart Hub #2 on the same addr + DB.
+	stopProcess(hub1)
+	hub1 = nil
+	time.Sleep(350 * time.Millisecond)
+
+	hub2, _ := startHubProcess(t, binPath, addr, dbPath)
+	defer stopProcess(hub2)
+
+	// Send msg #3 (with embedded newline) -> `listen` must reconnect automatically, preserve cursor (no replay of #1/#2),
+	// and stream #3 as a single JSON line!
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "After restart\nsecond line").CombinedOutput(); err != nil {
+		t.Fatalf("send #3 failed: %v\n%s", err, string(out))
+	}
+
+	var line3 string
+	select {
+	case line3 = <-linesCh:
+	case <-time.After(12 * time.Second):
+		t.Fatalf("timed out waiting for streamed line #3 after Hub restart; stderr=%s", listenStderr.String())
+	}
+	var msg3 domain.Message
+	if err := json.Unmarshal([]byte(line3), &msg3); err != nil {
+		t.Fatalf("expected valid JSONL line for #3, got %q: %v", line3, err)
+	}
+	if msg3.Seq != 3 || msg3.Content != "After restart\nsecond line" {
+		t.Fatalf("unexpected streamed msg #3 (cursor lost or replayed?): %+v", msg3)
+	}
+
+	// Also verify `wait --follow --format text` streams compact `[#seq] author: text` lines cleanly.
+	followCmd := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--as", "TextFollower", "--after-seq", "3", "--timeout", "5", "--follow", "--format", "text")
+	followOut, err := followCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("follow stdout pipe: %v", err)
+	}
+	if err := followCmd.Start(); err != nil {
+		t.Fatalf("start wait --follow: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(followCmd) })
+
+	followLines := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(followOut)
+		for sc.Scan() {
+			followLines <- sc.Text()
+		}
+	}()
+	waitForMemberStatus(t, binPath, hubURL, "general", "TextFollower", domain.StatusListening)
+
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Text stream check").CombinedOutput(); err != nil {
+		t.Fatalf("send #4 failed: %v\n%s", err, string(out))
+	}
+	select {
+	case line4 := <-linesCh:
+		var msg4 domain.Message
+		if err := json.Unmarshal([]byte(line4), &msg4); err != nil || msg4.Seq != 4 {
+			t.Fatalf("expected JSONL msg #4 on listen, got %q (err=%v)", line4, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listen missed msg #4")
+	}
+	select {
+	case txtLine := <-followLines:
+		if txtLine != "[#4] Owner: Text stream check" {
+			t.Fatalf("unexpected wait --follow text line: %q", txtLine)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("wait --follow missed msg #4")
+	}
+
+	// Removing StreamBot from the room must terminate `listen` cleanly with MEMBER_REMOVED.
+	req, _ := http.NewRequest(http.MethodDelete, hubURL+"/api/v1/rooms/general/members/"+botMember.MemberID, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("remove member HTTP call failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 removing StreamBot, got %d", resp.StatusCode)
+	}
+
+	select {
+	case err := <-listenDone:
+		if err == nil {
+			t.Fatalf("expected listen to exit non-zero on MEMBER_REMOVED")
+		}
+		if !contains(listenStderr.String(), "MEMBER_REMOVED") {
+			t.Fatalf("expected MEMBER_REMOVED on stderr, got:\n%s", listenStderr.String())
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatalf("listen did not exit after member removal; stderr=%s", listenStderr.String())
+	}
+
+	if !contains(listenStderr.String(), "reconnecting") || !contains(listenStderr.String(), "reconnected") {
+		t.Fatalf("expected reconnect logs on listen stderr, got:\n%s", listenStderr.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestClientTransientErrorsAndListenResetDBRecovery(t *testing.T) {
+	// 1. Verify transient vs terminal error classification.
+	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		if !client.IsTransientError(&client.HTTPError{StatusCode: code, Body: "bad gateway"}) {
+			t.Fatalf("expected HTTP %d to be transient", code)
+		}
+	}
+	if client.IsTransientError(&client.HTTPError{StatusCode: http.StatusNotFound, Body: "not found"}) {
+		t.Fatalf("expected HTTP 404 not to be transient")
+	}
+	if !client.IsTransientError(io.EOF) || !client.IsTransientError(io.ErrUnexpectedEOF) {
+		t.Fatalf("expected EOF/UnexpectedEOF to be transient")
+	}
+	if client.IsTransientError(domain.NewError(domain.ErrRoomNotFound, "missing", "")) ||
+		client.IsTransientError(domain.NewError(domain.ErrMemberRemoved, "kicked", "")) ||
+		client.IsTransientError(context.Canceled) {
+		t.Fatalf("expected domain/cancel errors not to be transient")
+	}
+
+	// 2. Verify `wait` retries across transient HTTP 502/503 responses and returns clean JSON.
+	binPath := buildBinary(t)
+	var waitCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/rooms/general/members":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(domain.JoinRoomResult{
+				Member: domain.Member{MemberID: "mem_proxy", RoomSlug: "general", DisplayName: "ProxyWaiter"},
+				Room:   domain.Room{Slug: "general", LatestSeq: 0},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/rooms/general/wait":
+			n := waitCalls.Add(1)
+			if n == 1 {
+				http.Error(w, "upstream restarting", http.StatusBadGateway)
+				return
+			}
+			if n == 2 {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(domain.WaitForMessagesResult{
+				Messages:  []domain.Message{{Seq: 1, RoomSlug: "general", AuthorName: "Owner", Content: "After 502/503"}},
+				LatestSeq: 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	waitCmd := exec.Command(binPath, "wait", "--hub", srv.URL, "--room", "general", "--as", "ProxyWaiter", "--after-seq", "0", "--timeout", "10")
+	var wOut, wErr bytes.Buffer
+	waitCmd.Stdout = &wOut
+	waitCmd.Stderr = &wErr
+	if err := waitCmd.Run(); err != nil {
+		t.Fatalf("wait across 502/503 failed: %v\nstderr=%s", err, wErr.String())
+	}
+	var wRes domain.WaitForMessagesResult
+	if err := json.Unmarshal(wOut.Bytes(), &wRes); err != nil {
+		t.Fatalf("invalid wait stdout JSON: %v\nstdout=%s", err, wOut.String())
+	}
+	if len(wRes.Messages) != 1 || wRes.Messages[0].Content != "After 502/503" || waitCalls.Load() < 3 {
+		t.Fatalf("unexpected proxy wait result (calls=%d): %+v", waitCalls.Load(), wRes)
+	}
+
+	// 3. Verify `listen --mark-read`, `--member-id` cursor resume, and wiped-DB re-join recovery.
+	db1 := filepath.Join(t.TempDir(), "reset-1.db")
+	db2 := filepath.Join(t.TempDir(), "reset-2.db")
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	hub1, hubURL := startHubProcess(t, binPath, addr, db1)
+	defer func() { stopProcess(hub1) }()
+
+	listenCmd := exec.Command(binPath, "listen", "--hub", hubURL, "--room", "general", "--as", "MarkReadListener", "--timeout", "5", "--mark-read", "--format", "jsonl")
+	stdoutPipe, err := listenCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	var lErr syncBuffer
+	listenCmd.Stderr = &lErr
+	if err := listenCmd.Start(); err != nil {
+		t.Fatalf("start listen --mark-read: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(listenCmd) })
+
+	lines := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+
+	waitForMemberStatus(t, binPath, hubURL, "general", "MarkReadListener", domain.StatusListening)
+
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Mark me read").CombinedOutput(); err != nil {
+		t.Fatalf("send failed: %v\n%s", err, string(out))
+	}
+	select {
+	case <-lines:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for msg #1")
+	}
+
+	// With `--mark-read`, last_read_seq must advance to 1.
+	deadline := time.Now().Add(3 * time.Second)
+	var readSeq int64
+	for time.Now().Before(deadline) {
+		m := waitForMemberStatus(t, binPath, hubURL, "general", "MarkReadListener", "")
+		readSeq = m.LastReadSeq
+		if readSeq == 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if readSeq != 1 {
+		t.Fatalf("expected --mark-read listener last_read_seq=1, got %d", readSeq)
+	}
+
+	// Restart Hub against a fresh DB (simulating wiped state -> MEMBER_NOT_FOUND -> re-join by --as + conversation_ref).
+	stopProcess(hub1)
+	hub1 = nil
+	hub2, _ := startHubProcess(t, binPath, addr, db2)
+	defer stopProcess(hub2)
+
+	// Wait briefly for listener to detect MEMBER_NOT_FOUND and re-join hub2.
+	waitForMemberStatus(t, binPath, hubURL, "general", "MarkReadListener", domain.StatusListening)
+
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "On fresh DB").CombinedOutput(); err != nil {
+		t.Fatalf("send on fresh DB failed: %v\n%s", err, string(out))
+	}
+	select {
+	case line := <-lines:
+		var m domain.Message
+		if err := json.Unmarshal([]byte(line), &m); err != nil || m.Content != "On fresh DB" {
+			t.Fatalf("unexpected msg after fresh-DB re-join: %q (err=%v)", line, err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for message after fresh-DB re-join; stderr=%s", lErr.String())
+	}
+	if !contains(lErr.String(), "re-joining") {
+		t.Fatalf("expected re-join log on stderr after MEMBER_NOT_FOUND, got:\n%s", lErr.String())
+	}
+
+	// Verify `--member-id` + `--after-seq -1` resumes from the member's saved cursor and `wait --format text` formats compactly.
+	mid2 := waitForMemberStatus(t, binPath, hubURL, "general", "MarkReadListener", "").MemberID
+	stopProcess(listenCmd)
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--human", "--as", "Owner", "--content", "Cursor resume check").CombinedOutput(); err != nil {
+		t.Fatalf("send #2 on fresh DB failed: %v\n%s", err, string(out))
+	}
+	waitTextOut, err := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--member-id", mid2, "--after-seq", "-1", "--format", "text", "--timeout", "5").Output()
+	if err != nil {
+		t.Fatalf("wait --member-id --after-seq -1 --format text failed: %v", err)
+	}
+	if strings.TrimSpace(string(waitTextOut)) != "[#2] Owner: Cursor resume check" {
+		t.Fatalf("unexpected wait --format text output: %q", string(waitTextOut))
 	}
 }
 

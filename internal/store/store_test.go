@@ -2,11 +2,15 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/agent-chat/agent-chat/internal/domain"
 	"github.com/agent-chat/agent-chat/internal/store"
@@ -566,5 +570,365 @@ func TestReconnectUnreadCatchupCommitSearchAbortIfHumanAndRoomArchive(t *testing
 	})
 	if err != nil || len(searchRes.Messages) != 1 || searchRes.Messages[0].Seq != 2 {
 		t.Fatalf("commit search failed: %+v err=%v", searchRes, err)
+	}
+}
+
+func TestWorkingStatusMigrationAndSessionHeartbeatReaping(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-migrate.db")
+
+	// Seed a legacy database whose members.status CHECK constraint lacks 'working' and has FK message data.
+	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(ON)")
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE rooms (
+    slug TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    paused INTEGER NOT NULL DEFAULT 0,
+    max_auto_turns INTEGER NOT NULL DEFAULT 12,
+    auto_turns_used INTEGER NOT NULL DEFAULT 0,
+    latest_seq INTEGER NOT NULL DEFAULT 1,
+    human_last_read_seq INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+    member_id TEXT PRIMARY KEY,
+    room_slug TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    is_human INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT '',
+    client_type TEXT NOT NULL DEFAULT 'unknown',
+    conversation_ref TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'listening', 'thinking', 'idle', 'offline')),
+    muted INTEGER NOT NULL DEFAULT 0,
+    removed INTEGER NOT NULL DEFAULT 0,
+    last_read_seq INTEGER NOT NULL DEFAULT 0,
+    mcp_session_id TEXT NOT NULL DEFAULT '',
+    joined_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_slug TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    member_id TEXT NOT NULL REFERENCES members(member_id),
+    author_name TEXT NOT NULL,
+    author_is_human INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'chat',
+    content TEXT NOT NULL,
+    reply_to_seq INTEGER,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    is_decision INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);`
+	oldTS := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO rooms (slug, title, created_at, updated_at) VALUES ('general', 'General', ?, ?)`, oldTS, oldTS); err != nil {
+		t.Fatalf("seed legacy room: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO members (member_id, room_slug, agent_id, display_name, status, mcp_session_id, joined_at, last_seen_at) VALUES ('mem_legacy_1', 'general', 'codex', 'Codex-Reviewer', 'idle', 'sess_alive', ?, ?)`, oldTS, oldTS); err != nil {
+		t.Fatalf("seed legacy member: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO messages (room_slug, seq, member_id, author_name, content, created_at) VALUES ('general', 1, 'mem_legacy_1', 'Codex-Reviewer', 'Legacy message preserved', ?)`, oldTS); err != nil {
+		t.Fatalf("seed legacy message: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open with store.Open -> migrates schema safely preserving all rows.
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	msgs, err := s.ReadMessages(ctx, domain.ReadMessagesInput{Room: "general", Limit: 10})
+	if err != nil || len(msgs.Messages) != 1 || msgs.Messages[0].Content != "Legacy message preserved" {
+		t.Fatalf("expected legacy message preserved, got %+v err=%v", msgs, err)
+	}
+
+	// Note Open() resets status='offline', mcp_session_id=''; verify StatusWorking now succeeds!
+	// Wait: test active session protection + TouchMember revival too.
+	jLive, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "LiveCoder",
+		ConversationRef: "live-coder-conv",
+		MCPSessionID:    "sess_live_bridge",
+	})
+	if err != nil {
+		t.Fatalf("join live coder: %v", err)
+	}
+	mWork, changed, err := s.SetMemberStatus(ctx, "general", jLive.Member.MemberID, domain.StatusWorking)
+	if err != nil || !changed || mWork.Status != domain.StatusWorking {
+		t.Fatalf("set working status failed: m=%+v changed=%v err=%v", mWork, changed, err)
+	}
+
+	// Reaping with active session present MUST NOT drop active coder to offline even if idleAfter/offlineAfter are tiny!
+	// Note workingTimeout has a 15m floor, so working stays working within 15m; even if it later became idle, live session never marks offline.
+	reaped, err := s.ReapStaleMembers(ctx, nil, map[string]bool{"sess_live_bridge": true}, 1*time.Millisecond, 2*time.Millisecond)
+	if err != nil {
+		t.Fatalf("reap with live session: %v", err)
+	}
+	if len(reaped) != 0 {
+		t.Fatalf("expected active session working member not to be reaped, got %+v", reaped)
+	}
+
+	// Once MCP session closes (not in activeSessions), stale member reaps to offline after offlineAfter.
+	time.Sleep(10 * time.Millisecond)
+	reapedOff, err := s.ReapStaleMembers(ctx, nil, nil, 1*time.Millisecond, 2*time.Millisecond)
+	if err != nil {
+		t.Fatalf("reap dead session: %v", err)
+	}
+	var gotOffline bool
+	for _, r := range reapedOff {
+		if r.MemberID == jLive.Member.MemberID && r.Status == domain.StatusOffline {
+			gotOffline = true
+		}
+	}
+	if !gotOffline {
+		t.Fatalf("expected disconnected member reaped to offline, got %+v", reapedOff)
+	}
+
+	// TouchMember revives offline member back to online & refreshes mcp_session_id.
+	revived, revivedChanged, err := s.TouchMember(ctx, "general", jLive.Member.MemberID, "sess_rebound_2")
+	if err != nil || !revivedChanged || revived.Status != domain.StatusOnline || revived.MCPSessionID != "sess_rebound_2" {
+		t.Fatalf("touch member revival failed: m=%+v changed=%v err=%v", revived, revivedChanged, err)
+	}
+}
+
+func TestDeliveredVsReadCursorsAndMigration(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	sender, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Claude",
+		ConversationRef: "sender-conv",
+	})
+	if err != nil {
+		t.Fatalf("join sender: %v", err)
+	}
+
+	// Post #1 and #2 before listener joins.
+	for i := 1; i <= 2; i++ {
+		if _, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
+			Room:     "general",
+			MemberID: sender.Member.MemberID,
+			Content:  fmt.Sprintf("Pre-join msg #%d", i),
+		}); err != nil {
+			t.Fatalf("post #%d: %v", i, err)
+		}
+	}
+
+	// Fresh join initializes both last_read_seq and last_delivered_seq to latest_seq (2).
+	listener, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Listener",
+		ConversationRef: "listener-conv",
+	})
+	if err != nil {
+		t.Fatalf("join listener: %v", err)
+	}
+	if listener.Member.LastReadSeq != 2 || listener.Member.LastDeliveredSeq != 2 {
+		t.Fatalf("expected fresh join cursors at 2, got read=%d delivered=%d", listener.Member.LastReadSeq, listener.Member.LastDeliveredSeq)
+	}
+
+	// Sender posts #3 and #4 while listener is offline/listening.
+	for i := 3; i <= 4; i++ {
+		if _, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
+			Room:     "general",
+			MemberID: sender.Member.MemberID,
+			Content:  fmt.Sprintf("Unread msg #%d", i),
+		}); err != nil {
+			t.Fatalf("post #%d: %v", i, err)
+		}
+	}
+
+	// EnterWait advances ONLY last_delivered_seq, never last_read_seq.
+	mWait, _, _, err := s.EnterWait(ctx, "general", listener.Member.MemberID, 3)
+	if err != nil {
+		t.Fatalf("enter wait: %v", err)
+	}
+	if mWait.LastDeliveredSeq != 3 || mWait.LastReadSeq != 2 {
+		t.Fatalf("expected EnterWait to advance only delivered=3 and keep read=2, got delivered=%d read=%d", mWait.LastDeliveredSeq, mWait.LastReadSeq)
+	}
+
+	// MarkDelivered advances ONLY last_delivered_seq, never last_read_seq.
+	mDeliv, err := s.MarkDelivered(ctx, "general", listener.Member.MemberID, 4)
+	if err != nil {
+		t.Fatalf("mark delivered: %v", err)
+	}
+	if mDeliv.LastDeliveredSeq != 4 || mDeliv.LastReadSeq != 2 {
+		t.Fatalf("expected MarkDelivered to advance only delivered=4 and keep read=2, got delivered=%d read=%d", mDeliv.LastDeliveredSeq, mDeliv.LastReadSeq)
+	}
+
+	// read_messages(member_id=...) without after_seq continues using last_read_seq (2).
+	unreadRead, err := s.ReadMessages(ctx, domain.ReadMessagesInput{
+		Room:            "general",
+		MemberID:        listener.Member.MemberID,
+		UseMemberCursor: true,
+		MarkRead:        false,
+	})
+	if err != nil {
+		t.Fatalf("read messages without mark_read: %v", err)
+	}
+	if unreadRead.AfterSeq != 2 || unreadRead.LastReadSeq != 2 || len(unreadRead.Messages) != 2 || unreadRead.Messages[0].Seq != 3 || unreadRead.Messages[1].Seq != 4 {
+		t.Fatalf("unexpected cursor read when mark_read=false: %+v", unreadRead)
+	}
+
+	// JoinRoom reconnect uses last_read_seq (2) so listener-only messages stay unread.
+	rejoin, err := s.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Listener",
+		ConversationRef: "listener-conv",
+	})
+	if err != nil {
+		t.Fatalf("rejoin listener: %v", err)
+	}
+	if rejoin.PreviousLastReadSeq != 2 || rejoin.UnreadCount != 2 || len(rejoin.UnreadMessages) != 2 {
+		t.Fatalf("expected unread_messages=[#3,#4] on reconnect, got %+v", rejoin)
+	}
+
+	// MarkRead(3) advances last_read_seq to 3 while preserving higher last_delivered_seq=4.
+	mRead3, err := s.MarkRead(ctx, "general", listener.Member.MemberID, 3)
+	if err != nil {
+		t.Fatalf("mark read 3: %v", err)
+	}
+	if mRead3.LastReadSeq != 3 || mRead3.LastDeliveredSeq != 4 {
+		t.Fatalf("expected read=3 delivered=4, got read=%d delivered=%d", mRead3.LastReadSeq, mRead3.LastDeliveredSeq)
+	}
+
+	// read_messages(mark_read=true) advances last_read_seq to 4.
+	consumed, err := s.ReadMessages(ctx, domain.ReadMessagesInput{
+		Room:            "general",
+		MemberID:        listener.Member.MemberID,
+		UseMemberCursor: true,
+		MarkRead:        true,
+	})
+	if err != nil || consumed.AfterSeq != 3 || consumed.LastReadSeq != 4 || len(consumed.Messages) != 1 || consumed.Messages[0].Seq != 4 {
+		t.Fatalf("expected consumed=[#4] with last_read_seq=4, got %+v err=%v", consumed, err)
+	}
+
+	// MarkRead past last_delivered_seq also ensures last_delivered_seq >= last_read_seq.
+	if _, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: sender.Member.MemberID,
+		Content:  "Direct read msg #5",
+	}); err != nil {
+		t.Fatalf("post #5: %v", err)
+	}
+	mRead5, err := s.MarkRead(ctx, "general", listener.Member.MemberID, 5)
+	if err != nil {
+		t.Fatalf("mark read 5: %v", err)
+	}
+	if mRead5.LastReadSeq != 5 || mRead5.LastDeliveredSeq != 5 {
+		t.Fatalf("expected MarkRead(5) to keep delivered >= read (5/5), got read=%d delivered=%d", mRead5.LastReadSeq, mRead5.LastDeliveredSeq)
+	}
+
+	// PostMessage advances both last_read_seq and last_delivered_seq to the new seq.
+	if _, _, _, err := s.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: sender.Member.MemberID,
+		Content:  "Msg #6",
+	}); err != nil {
+		t.Fatalf("post #6: %v", err)
+	}
+	_, _, mAfterPost, err := s.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: listener.Member.MemberID,
+		Content:  "Reply #7",
+	})
+	if err != nil {
+		t.Fatalf("post #7: %v", err)
+	}
+	if mAfterPost.LastReadSeq != 7 || mAfterPost.LastDeliveredSeq != 7 {
+		t.Fatalf("expected PostMessage to advance both cursors to 7, got read=%d delivered=%d", mAfterPost.LastReadSeq, mAfterPost.LastDeliveredSeq)
+	}
+
+	// Migration test: existing database with 'working' status check but missing last_delivered_seq.
+	migPath := filepath.Join(t.TempDir(), "migrate-delivered.db")
+	rawDB, err := sql.Open("sqlite", migPath+"?_pragma=foreign_keys(ON)")
+	if err != nil {
+		t.Fatalf("open raw migrate db: %v", err)
+	}
+	preDeliveredDDL := `
+CREATE TABLE rooms (
+    slug TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    max_auto_turns INTEGER NOT NULL DEFAULT 12 CHECK (max_auto_turns >= 0),
+    auto_turns_used INTEGER NOT NULL DEFAULT 0 CHECK (auto_turns_used >= 0),
+    latest_seq INTEGER NOT NULL DEFAULT 8 CHECK (latest_seq >= 0),
+    human_last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (human_last_read_seq >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+    member_id TEXT PRIMARY KEY,
+    room_slug TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    is_human INTEGER NOT NULL DEFAULT 0 CHECK (is_human IN (0, 1)),
+    role TEXT NOT NULL DEFAULT '',
+    client_type TEXT NOT NULL DEFAULT 'unknown',
+    conversation_ref TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'listening', 'thinking', 'working', 'idle', 'offline')),
+    muted INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+    removed INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
+    last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+    mcp_session_id TEXT NOT NULL DEFAULT '',
+    joined_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);`
+	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := rawDB.Exec(preDeliveredDDL); err != nil {
+		t.Fatalf("seed pre-delivered schema: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO rooms (slug, title, latest_seq, created_at, updated_at) VALUES ('general', 'General', 8, ?, ?)`, nowTS, nowTS); err != nil {
+		t.Fatalf("seed room: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO members (member_id, room_slug, agent_id, display_name, last_read_seq, joined_at, last_seen_at) VALUES ('mem_mig_1', 'general', 'claude', 'Claude', 5, ?, ?)`, nowTS, nowTS); err != nil {
+		t.Fatalf("seed member: %v", err)
+	}
+	_ = rawDB.Close()
+
+	migStore, err := store.Open(ctx, migPath)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	migMember, err := migStore.GetMember(ctx, "general", "mem_mig_1")
+	if err != nil {
+		t.Fatalf("get migrated member: %v", err)
+	}
+	if migMember.LastReadSeq != 5 || migMember.LastDeliveredSeq != 5 {
+		t.Fatalf("expected backfilled last_delivered_seq=5, got read=%d delivered=%d", migMember.LastReadSeq, migMember.LastDeliveredSeq)
+	}
+	if _, err := migStore.MarkDelivered(ctx, "general", "mem_mig_1", 8); err != nil {
+		t.Fatalf("advance migrated delivered seq: %v", err)
+	}
+	_ = migStore.Close()
+
+	// Reopening must not overwrite last_delivered_seq back to last_read_seq.
+	migStore2, err := store.Open(ctx, migPath)
+	if err != nil {
+		t.Fatalf("reopen migrated store: %v", err)
+	}
+	defer func() { _ = migStore2.Close() }()
+	migMember2, err := migStore2.GetMember(ctx, "general", "mem_mig_1")
+	if err != nil {
+		t.Fatalf("get reopened migrated member: %v", err)
+	}
+	if migMember2.LastReadSeq != 5 || migMember2.LastDeliveredSeq != 8 {
+		t.Fatalf("expected reopen to preserve read=5 delivered=8, got read=%d delivered=%d", migMember2.LastReadSeq, migMember2.LastDeliveredSeq)
 	}
 }

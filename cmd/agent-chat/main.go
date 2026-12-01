@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -57,6 +59,8 @@ func main() {
 		err = runSend(args)
 	case "wait":
 		err = runWait(args)
+	case "listen":
+		err = runListen(args)
 	case "read":
 		err = runRead(args)
 	case "search":
@@ -91,7 +95,8 @@ Usage:
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> --content <text> [flags]
-  agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions]
+  agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions] [--follow] [--format json|jsonl|text]
+  agent-chat listen     [--room general] [--as CLI-Listener] [--role listener] [--after-seq -1] [--timeout 30] [--only-mentions] [--format jsonl|text] [--mark-read]
   agent-chat read       --room <slug> [--member-id <id>] [--after-seq <n>] [--mark-read] [--limit 50]
   agent-chat search     [--room <slug>] [--commit <sha>] [--q <text>] [--review-status <status>]
   agent-chat who        --room <slug>
@@ -503,45 +508,384 @@ func runSend(args []string) error {
 	return printJSON(res)
 }
 
+type streamOptions struct {
+	HubURL       string
+	Token        string
+	Room         string
+	AsName       string
+	Role         string
+	MemberID     string
+	AfterSeq     int64
+	TimeoutSec   int
+	OnlyMentions bool
+	Follow       bool
+	Format       string
+	MarkRead     bool
+	Stdout       io.Writer
+	Stderr       io.Writer
+}
+
+func addStreamFlags(fs *flag.FlagSet, opts *streamOptions, defaultAs, defaultRole string, defaultAfterSeq int64, defaultFormat string) {
+	fs.StringVar(&opts.HubURL, "hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
+	fs.StringVar(&opts.Token, "token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
+	fs.StringVar(&opts.Room, "room", domain.DefaultRoomSlug, "Room slug")
+	fs.StringVar(&opts.AsName, "as", defaultAs, "Display name")
+	fs.StringVar(&opts.Role, "role", defaultRole, "Role label when auto-joining")
+	fs.StringVar(&opts.MemberID, "member-id", "", "Existing member_id (optional)")
+	fs.Int64Var(&opts.AfterSeq, "after-seq", defaultAfterSeq, "Wait for messages with seq > after-seq (-1 uses current latest/cursor)")
+	fs.IntVar(&opts.TimeoutSec, "timeout", domain.DefaultWaitTimeoutSec, "Per-poll timeout in seconds (1..120)")
+	fs.BoolVar(&opts.OnlyMentions, "only-mentions", false, "Only wake on mentions or @all")
+	fs.StringVar(&opts.Format, "format", defaultFormat, "Output format")
+}
+
 func runWait(args []string) error {
+	var opts streamOptions
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
-	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
-	token := fs.String("token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
-	room := fs.String("room", domain.DefaultRoomSlug, "Room slug")
-	asName := fs.String("as", "CLI-Agent", "Display name")
-	memberID := fs.String("member-id", "", "Existing member_id (optional)")
-	afterSeq := fs.Int64("after-seq", 0, "Wait for messages with seq > after-seq")
-	timeoutSec := fs.Int("timeout", 30, "Timeout in seconds (1..120)")
-	onlyMentions := fs.Bool("only-mentions", false, "Only wake on mentions or @all")
+	addStreamFlags(fs, &opts, "CLI-Agent", "cli", 0, "")
+	fs.BoolVar(&opts.Follow, "follow", false, "Keep streaming messages continuously across polls and Hub restarts")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if opts.Format == "" {
+		if opts.Follow {
+			opts.Format = "jsonl"
+		} else {
+			opts.Format = "json"
+		}
+	}
+	switch opts.Format {
+	case "json", "jsonl", "text":
+	default:
+		return fmt.Errorf("invalid --format %q (expected json, jsonl, or text)", opts.Format)
+	}
+	if opts.Follow && opts.Format == "json" {
+		opts.Format = "jsonl"
+	}
+	opts.Stdout = os.Stdout
+	opts.Stderr = os.Stderr
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	c := client.New(*hubURL, *token)
+	return runWaitStream(ctx, opts)
+}
 
-	mid := *memberID
-	if mid == "" {
-		cwd, _ := os.Getwd()
-		joined, err := c.JoinRoom(ctx, domain.JoinRoomInput{
-			Room:            *room,
-			AgentName:       *asName,
-			ClientType:      "cli",
-			ConversationRef: "cli:" + domain.NormalizeAgentID(*asName),
-			Workspace:       cwd,
-		})
-		if err != nil {
-			return err
-		}
-		mid = joined.Member.MemberID
-	}
-
-	res, err := c.WaitForMessages(ctx, *room, mid, *afterSeq, *timeoutSec, *onlyMentions)
-	if err != nil {
+func runListen(args []string) error {
+	var opts streamOptions
+	opts.Follow = true
+	fs := flag.NewFlagSet("listen", flag.ContinueOnError)
+	addStreamFlags(fs, &opts, "CLI-Listener", "listener", -1, "jsonl")
+	fs.BoolVar(&opts.MarkRead, "mark-read", false, "Advance member last_read_seq as messages arrive")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return printJSON(res)
+	switch opts.Format {
+	case "jsonl", "text":
+	default:
+		return fmt.Errorf("invalid --format %q (expected jsonl or text)", opts.Format)
+	}
+	opts.Stdout = os.Stdout
+	opts.Stderr = os.Stderr
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runWaitStream(ctx, opts)
+}
+
+var textLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
+func writeStreamMessages(bw *bufio.Writer, format string, msgs []domain.Message) error {
+	for _, msg := range msgs {
+		switch format {
+		case "jsonl":
+			b, err := json.Marshal(msg)
+			if err != nil {
+				return err
+			}
+			if _, err := bw.Write(b); err != nil {
+				return err
+			}
+			if err := bw.WriteByte('\n'); err != nil {
+				return err
+			}
+		case "text":
+			cleanText := textLineReplacer.Replace(strings.TrimSpace(msg.Content))
+			if _, err := fmt.Fprintf(bw, "[#%d] %s: %s\n", msg.Seq, msg.AuthorName, cleanText); err != nil {
+				return err
+			}
+		}
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeWaitResult(w io.Writer, bw *bufio.Writer, format string, res domain.WaitForMessagesResult) error {
+	if format == "json" {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	return writeStreamMessages(bw, format, res.Messages)
+}
+
+func sleepWaitBackoff(ctx context.Context, backoff *time.Duration) bool {
+	const maxBackoff = 5 * time.Second
+	timer := time.NewTimer(*backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+	}
+	*backoff *= 2
+	if *backoff > maxBackoff {
+		*backoff = maxBackoff
+	}
+	return true
+}
+
+func runWaitStream(ctx context.Context, opts streamOptions) error {
+	timeoutSec := domain.ClampWaitTimeout(opts.TimeoutSec)
+	overallCtx := ctx
+	var cancelOverall context.CancelFunc
+	var deadline time.Time
+	if !opts.Follow {
+		deadline = time.Now().Add(time.Duration(timeoutSec) * time.Second)
+		overallCtx, cancelOverall = context.WithDeadline(ctx, deadline)
+		defer cancelOverall()
+	}
+
+	c := client.New(opts.HubURL, opts.Token)
+	bw := bufio.NewWriter(opts.Stdout)
+	cwd, _ := os.Getwd()
+
+	autoJoined := strings.TrimSpace(opts.MemberID) == ""
+	memberID := strings.TrimSpace(opts.MemberID)
+	afterSeq := opts.AfterSeq
+	cursorResolved := afterSeq >= 0
+
+	backoff := 500 * time.Millisecond
+	disconnected := false
+	everConnected := false
+	var lastTransientErr error
+
+	cleanExit := func() error {
+		if opts.Follow && autoJoined && memberID != "" && !disconnected {
+			leaveCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			_, _ = c.LeaveRoom(leaveCtx, opts.Room, memberID)
+			cancel()
+		}
+		if ctx.Err() != nil {
+			if opts.Follow {
+				return nil
+			}
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	handleError := func(err error, reqTimedOut bool) (retry bool, retErr error) {
+		if ctx.Err() != nil {
+			return false, cleanExit()
+		}
+		if !opts.Follow && overallCtx.Err() != nil {
+			if disconnected && lastTransientErr != nil {
+				return false, fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
+			}
+			if !everConnected {
+				return false, err
+			}
+			return false, writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
+				TimedOut: true,
+				Messages: []domain.Message{},
+			})
+		}
+
+		if de, ok := domain.AsError(err); ok {
+			if de.Code == domain.ErrMemberNotFound && autoJoined {
+				fmt.Fprintf(opts.Stderr, "[agent-chat] member binding lost; re-joining #%s as %s...\n", opts.Room, opts.AsName)
+				memberID = ""
+				return true, nil
+			}
+			return false, err
+		}
+
+		transient := client.IsTransientError(err) || (reqTimedOut && overallCtx.Err() == nil)
+		if !transient {
+			return false, err
+		}
+
+		c.CloseIdleConnections()
+		lastTransientErr = err
+		disconnected = true
+		fmt.Fprintf(opts.Stderr, "[agent-chat] connection lost (%v); reconnecting in %s...\n", err, backoff)
+		if !sleepWaitBackoff(overallCtx, &backoff) {
+			if ctx.Err() != nil {
+				return false, cleanExit()
+			}
+			return false, fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
+		}
+		return true, nil
+	}
+
+	markConnected := func() {
+		if disconnected {
+			fmt.Fprintf(opts.Stderr, "[agent-chat] reconnected to %s (after_seq=%d)\n", opts.HubURL, afterSeq)
+			disconnected = false
+		}
+		lastTransientErr = nil
+		everConnected = true
+		backoff = 500 * time.Millisecond
+	}
+
+	for {
+		if overallCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return cleanExit()
+			}
+			if disconnected && lastTransientErr != nil {
+				return fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
+			}
+			return writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
+				TimedOut: true,
+				Messages: []domain.Message{},
+			})
+		}
+
+		if memberID == "" {
+			reqCtx, reqCancel := context.WithTimeout(overallCtx, 10*time.Second)
+			joined, err := c.JoinRoom(reqCtx, domain.JoinRoomInput{
+				Room:            opts.Room,
+				AgentName:       opts.AsName,
+				Role:            opts.Role,
+				ClientType:      "cli",
+				ConversationRef: "cli:" + domain.NormalizeAgentID(opts.AsName),
+				Workspace:       cwd,
+			})
+			reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+			reqCancel()
+			if err != nil {
+				retry, retErr := handleError(err, reqTimedOut)
+				if !retry {
+					return retErr
+				}
+				continue
+			}
+			memberID = joined.Member.MemberID
+			if !cursorResolved {
+				afterSeq = joined.Room.LatestSeq
+				cursorResolved = true
+			} else if joined.Room.LatestSeq < afterSeq {
+				// If the Hub restarted against a reset DB, reset cursor so new messages aren't skipped.
+				afterSeq = 0
+			}
+			markConnected()
+		} else if !cursorResolved {
+			reqCtx, reqCancel := context.WithTimeout(overallCtx, 10*time.Second)
+			readRes, err := c.ReadMessages(reqCtx, opts.Room, client.ReadRequest{
+				MemberID: memberID,
+				Limit:    1,
+				MarkRead: false,
+			})
+			reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+			reqCancel()
+			if err != nil {
+				retry, retErr := handleError(err, reqTimedOut)
+				if !retry {
+					return retErr
+				}
+				continue
+			}
+			afterSeq = readRes.AfterSeq
+			cursorResolved = true
+			markConnected()
+		}
+
+		pollTimeout := timeoutSec
+		if !opts.Follow {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				if disconnected && lastTransientErr != nil {
+					return fmt.Errorf("wait deadline exceeded while reconnecting: %w", lastTransientErr)
+				}
+				return writeWaitResult(opts.Stdout, bw, opts.Format, domain.WaitForMessagesResult{
+					TimedOut: true,
+					Messages: []domain.Message{},
+				})
+			}
+			remSec := int(rem.Seconds())
+			if remSec < 1 {
+				remSec = 1
+			}
+			if remSec < pollTimeout {
+				pollTimeout = remSec
+			}
+		}
+
+		reqCtx, reqCancel := context.WithTimeout(overallCtx, time.Duration(pollTimeout+15)*time.Second)
+		res, err := c.WaitForMessages(reqCtx, opts.Room, memberID, afterSeq, pollTimeout, opts.OnlyMentions)
+		reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+		reqCancel()
+		if err != nil {
+			retry, retErr := handleError(err, reqTimedOut)
+			if !retry {
+				return retErr
+			}
+			continue
+		}
+
+		markConnected()
+
+		if res.RoomEvent != "" && (opts.Follow || opts.Format != "json") {
+			fmt.Fprintf(opts.Stderr, "[agent-chat] room event: %s\n", res.RoomEvent)
+		}
+
+		if len(res.Messages) > 0 {
+			maxSeq := afterSeq
+			for _, m := range res.Messages {
+				if m.Seq > maxSeq {
+					maxSeq = m.Seq
+				}
+			}
+			if err := writeWaitResult(opts.Stdout, bw, opts.Format, res); err != nil {
+				return err
+			}
+			afterSeq = maxSeq
+
+			if opts.MarkRead && memberID != "" && maxSeq > 0 {
+				mrCtx, mrCancel := context.WithTimeout(overallCtx, 10*time.Second)
+				_, mrErr := c.MarkRead(mrCtx, opts.Room, memberID, maxSeq)
+				mrTimedOut := errors.Is(mrCtx.Err(), context.DeadlineExceeded)
+				mrCancel()
+				if mrErr != nil {
+					retry, retErr := handleError(mrErr, mrTimedOut)
+					if !retry {
+						return retErr
+					}
+					continue
+				}
+			}
+		} else if res.LatestSeq > afterSeq {
+			afterSeq = res.LatestSeq
+		}
+
+		if res.RoomEvent == domain.RoomEventKicked {
+			return domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
+		}
+
+		if !opts.Follow {
+			if len(res.Messages) > 0 || res.RoomEvent != "" {
+				if len(res.Messages) == 0 && opts.Format == "json" {
+					return writeWaitResult(opts.Stdout, bw, opts.Format, res)
+				}
+				return nil
+			}
+			if res.TimedOut && time.Until(deadline) < time.Second {
+				return writeWaitResult(opts.Stdout, bw, opts.Format, res)
+			}
+		}
+	}
 }
 
 func runRead(args []string) error {

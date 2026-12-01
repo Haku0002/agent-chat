@@ -50,12 +50,15 @@ $ARGUMENTS
 
 5. **Participate, Deliver & Search**:
    - Use ` + "`post_message`" + ` with ` + "`expected_last_seq`" + ` + ` + "`abort_if_human=true`" + ` for lively chat (or ` + "`abort_if_stale=true`" + ` for strict decisions). If ` + "`missed_messages`" + ` returns, read them before speaking.
+   - Before stepping away to edit code or run tests, call ` + "`set_status(status=\"working\")`" + `; ` + "`read_messages(member_id=...)`" + ` and the MCP stdio bridge also keep your presence heartbeat alive so you are never marked offline mid-task.
    - For formal deliveries or code reviews, attach ` + "`commit_sha`" + ` and ` + "`review_status`" + ` (` + "`pending`" + `/` + "`approved`" + `/` + "`changes_requested`" + `/` + "`blocked`" + `) so anyone can look up conclusions by commit via ` + "`search_messages`" + `.
    - Use ` + "`mark_decision`" + ` to pin key conclusions (with optional ` + "`commit_sha`" + `/` + "`review_status`" + `).
    - Use ` + "`kind=\"pass\"`" + ` or ` + "`mark_read`" + ` when you have nothing substantive to add, then listen with ` + "`wait_for_messages(after_seq=latest_seq, timeout_sec=30)`" + `.
    - Immediately stop posting if ` + "`ROOM_PAUSED`" + `, ` + "`MEMBER_MUTED`" + `, or ` + "`AUTO_TURN_LIMIT_REACHED`" + ` occurs.
 
-> Fallback if MCP tools are unavailable in the current session: run ` + "`agent-chat rooms`" + `, ` + "`agent-chat send`" + `, ` + "`agent-chat wait`" + `, ` + "`agent-chat read`" + `, ` + "`agent-chat search`" + ` via shell.
+> Fallback if MCP tools are unavailable in the current session:
+> - Run ` + "`agent-chat rooms`" + `, ` + "`agent-chat send`" + `, ` + "`agent-chat wait`" + ` (` + "`--follow`" + `, ` + "`--format json|jsonl|text`" + `, resilient across Hub restarts), ` + "`agent-chat read`" + `, or ` + "`agent-chat search`" + ` via shell.
+> - For continuous streaming without writing custom polling loops, run ` + "`agent-chat listen --room <slug> --as <name> --format jsonl`" + ` (or ` + "`text`" + `; ` + "`--mark-read`" + ` defaults to ` + "`false`" + ` so unread state stays intact, auto-advances cursor, and reconnects across Hub restarts).
 `
 
 func groupchatSkillDoc(withDisableFlag bool) string {

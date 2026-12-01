@@ -69,6 +69,8 @@ func (s *Server) handleStreamableSSE(w http.ResponseWriter, r *http.Request) {
 		sid = r.URL.Query().Get("sessionId")
 	}
 	sess := s.getOrCreateSession(sid)
+	sess.incSSE()
+	defer sess.decSSE()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -85,6 +87,7 @@ func (s *Server) handleStreamableSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			sess.touch()
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
 		case payload, open := <-sess.notifyCh:
@@ -110,7 +113,11 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := s.createSession()
-	defer s.CloseSession(r.Context(), sess.ID)
+	sess.incSSE()
+	defer func() {
+		sess.decSSE()
+		s.CloseSession(r.Context(), sess.ID)
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -128,6 +135,7 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			sess.touch()
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
 		case payload, open := <-sess.notifyCh:

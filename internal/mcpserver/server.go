@@ -23,6 +23,8 @@ type Session struct {
 	subscriptions map[string]bool
 	inflight      map[string]context.CancelFunc
 	notifyCh      chan []byte
+	lastActivity  time.Time
+	sseCount      int
 	closed        bool
 }
 
@@ -36,7 +38,42 @@ func newSession(id string) *Session {
 		subscriptions: make(map[string]bool),
 		inflight:      make(map[string]context.CancelFunc),
 		notifyCh:      make(chan []byte, 64),
+		lastActivity:  time.Now().UTC(),
 	}
+}
+
+func (s *Session) touch() {
+	s.mu.Lock()
+	s.lastActivity = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Session) incSSE() {
+	s.mu.Lock()
+	s.sseCount++
+	s.lastActivity = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Session) decSSE() {
+	s.mu.Lock()
+	if s.sseCount > 0 {
+		s.sseCount--
+	}
+	s.lastActivity = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Session) isAlive(now time.Time, ttl time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.sseCount > 0 {
+		return true
+	}
+	return now.Sub(s.lastActivity) <= ttl
 }
 
 func (s *Session) send(payload []byte) {
@@ -103,10 +140,29 @@ type Server struct {
 }
 
 func NewServer(svc *hub.Service) *Server {
-	return &Server{
+	s := &Server{
 		svc:      svc,
 		sessions: make(map[string]*Session),
 	}
+	if svc != nil {
+		svc.SetActiveSessionsProvider(s.ActiveSessionIDs)
+	}
+	return s
+}
+
+// ActiveSessionIDs returns all open MCP session IDs backed by an active SSE pipe or recent heartbeat.
+func (s *Server) ActiveSessionIDs() map[string]bool {
+	now := time.Now().UTC()
+	const heartbeatTTL = 90 * time.Second
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]bool, len(s.sessions))
+	for id, sess := range s.sessions {
+		if sess.isAlive(now, heartbeatTTL) {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // StartNotificationForwarder listens to Hub events and emits MCP notifications/resources/updated
@@ -219,6 +275,9 @@ func (s *Server) CloseSession(ctx context.Context, id string) {
 // HandleRequest executes a single JSON-RPC 2.0 request or notification.
 // Returns (nil, nil) for notifications that require no JSON-RPC response body.
 func (s *Server) HandleRequest(ctx context.Context, sess *Session, req JSONRPCRequest) *JSONRPCResponse {
+	if sess != nil {
+		sess.touch()
+	}
 	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
 		if req.IsNotification() {
 			return nil

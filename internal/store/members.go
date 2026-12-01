@@ -13,7 +13,7 @@ import (
 
 const memberSelectCols = `
 	member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-	conversation_ref, workspace, status, muted, removed, last_read_seq,
+	conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
 	mcp_session_id, joined_at, last_seen_at
 `
 
@@ -41,6 +41,7 @@ func scanMember(sc scanner) (domain.Member, error) {
 		&muted,
 		&removed,
 		&m.LastReadSeq,
+		&m.LastDeliveredSeq,
 		&m.MCPSessionID,
 		&joinedAt,
 		&lastSeenAt,
@@ -66,7 +67,7 @@ func (s *Store) ListMembers(ctx context.Context, slug string, includeRemoved boo
 	if !includeRemoved {
 		query += ` AND removed = 0`
 	}
-	query += ` ORDER BY is_human DESC, CASE status WHEN 'listening' THEN 0 WHEN 'thinking' THEN 1 WHEN 'online' THEN 2 WHEN 'idle' THEN 3 ELSE 4 END, joined_at ASC`
+	query += ` ORDER BY is_human DESC, CASE status WHEN 'listening' THEN 0 WHEN 'working' THEN 1 WHEN 'thinking' THEN 2 WHEN 'online' THEN 3 WHEN 'idle' THEN 4 ELSE 5 END, joined_at ASC`
 
 	rows, err := s.reader.QueryContext(ctx, query, norm)
 	if err != nil {
@@ -208,11 +209,11 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO members (
 					member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-					conversation_ref, workspace, status, muted, removed, last_read_seq,
+					conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
 					mcp_session_id, joined_at, last_seen_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 0, 0, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 0, 0, ?, ?, ?, ?, ?)
 			`, memberID, slug, agentID, displayName, boolToInt(in.IsHuman), role, clientType,
-				convRef, workspace, latestSeq, in.MCPSessionID, now, now); err != nil {
+				convRef, workspace, latestSeq, latestSeq, in.MCPSessionID, now, now); err != nil {
 				return fmt.Errorf("insert member: %w", err)
 			}
 		}
@@ -490,10 +491,10 @@ func (s *Store) InviteMember(ctx context.Context, slug, agentName, role, clientT
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO members (
 				member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-				conversation_ref, workspace, status, muted, removed, last_read_seq,
+				conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
 				mcp_session_id, joined_at, last_seen_at
-			) VALUES (?, ?, ?, ?, 0, ?, ?, '', ?, 'offline', 0, 0, ?, '', ?, ?)
-		`, memberID, norm, agentID, displayName, normRole, normClient, normWS, latestSeq, now, now); err != nil {
+			) VALUES (?, ?, ?, ?, 0, ?, ?, '', ?, 'offline', 0, 0, ?, ?, '', ?, ?)
+		`, memberID, norm, agentID, displayName, normRole, normClient, normWS, latestSeq, latestSeq, now, now); err != nil {
 			return fmt.Errorf("insert invited member: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE slug = ?`, now, norm); err != nil {
@@ -593,13 +594,79 @@ func (s *Store) SetMemberStatus(ctx context.Context, slug, memberID string, stat
 	return m, changed, err
 }
 
+// TouchMember renews a non-removed member's heartbeat timestamp (and optionally rebinds
+// mcp_session_id or revives an offline member back to online when tool calls like
+// read_messages(member_id=...) prove the caller is still active).
+func (s *Store) TouchMember(ctx context.Context, slug, memberID, sessionID string) (domain.Member, bool, error) {
+	norm, err := domain.ValidateSlug(slug)
+	if err != nil {
+		return domain.Member{}, false, err
+	}
+	if strings.TrimSpace(memberID) == "" {
+		return domain.Member{}, false, nil
+	}
+
+	m, err := s.GetMember(ctx, norm, memberID)
+	if err != nil {
+		return domain.Member{}, false, err
+	}
+	if m.Removed || m.IsHuman {
+		return m, false, nil
+	}
+	nowTime := time.Now().UTC()
+	needSessionUpdate := sessionID != "" && m.MCPSessionID != sessionID
+	if m.Status != domain.StatusOffline && !needSessionUpdate && nowTime.Sub(m.LastSeenAt) < 15*time.Second {
+		return m, false, nil
+	}
+
+	s.writeMu.Lock()
+	now := formatTime(nowTime)
+	nextStatus := m.Status
+	statusChanged := false
+	if m.Status == domain.StatusOffline {
+		nextStatus = domain.StatusOnline
+		statusChanged = true
+	}
+	nextSID := m.MCPSessionID
+	if sessionID != "" {
+		nextSID = sessionID
+	}
+	_, execErr := s.writer.ExecContext(ctx, `
+		UPDATE members
+		SET status = ?, mcp_session_id = ?, last_seen_at = ?
+		WHERE room_slug = ? AND member_id = ? AND removed = 0
+	`, string(nextStatus), nextSID, now, norm, memberID)
+	s.writeMu.Unlock()
+	if execErr != nil {
+		return domain.Member{}, false, fmt.Errorf("touch member: %w", execErr)
+	}
+	m.Status = nextStatus
+	m.MCPSessionID = nextSID
+	m.LastSeenAt = nowTime
+	return m, statusChanged, nil
+}
+
+// MarkRead advances last_read_seq (and guarantees last_delivered_seq >= last_read_seq).
 func (s *Store) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq int64) (domain.Member, error) {
+	return s.advanceMemberCursors(ctx, slug, memberID, lastReadSeq, true)
+}
+
+// MarkDelivered advances last_delivered_seq for a waiter/listener without changing last_read_seq.
+func (s *Store) MarkDelivered(ctx context.Context, slug, memberID string, lastDeliveredSeq int64) (domain.Member, error) {
+	return s.advanceMemberCursors(ctx, slug, memberID, lastDeliveredSeq, false)
+}
+
+func (s *Store) advanceMemberCursors(ctx context.Context, slug, memberID string, seq int64, advanceRead bool) (domain.Member, error) {
 	norm, err := domain.ValidateSlug(slug)
 	if err != nil {
 		return domain.Member{}, err
 	}
-	if lastReadSeq < 0 {
-		return domain.Member{}, domain.NewError(domain.ErrInvalidArgument, "last_read_seq must be >= 0", "")
+	if seq < 0 {
+		field := "last_delivered_seq"
+		if advanceRead {
+			field = "last_read_seq"
+		}
+		return domain.Member{}, domain.NewError(domain.ErrInvalidArgument, field+" must be >= 0", "")
 	}
 
 	s.writeMu.Lock()
@@ -613,8 +680,11 @@ func (s *Store) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq
 		defer func() { _ = tx.Rollback() }()
 
 		var removed int
-		var curRead int64
-		err = tx.QueryRowContext(ctx, `SELECT removed, last_read_seq FROM members WHERE room_slug = ? AND member_id = ?`, norm, memberID).Scan(&removed, &curRead)
+		var curRead, curDelivered int64
+		err = tx.QueryRowContext(ctx, `
+			SELECT removed, last_read_seq, last_delivered_seq
+			FROM members WHERE room_slug = ? AND member_id = ?
+		`, norm, memberID).Scan(&removed, &curRead, &curDelivered)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NewError(domain.ErrMemberNotFound, "member not found in room", "")
 		}
@@ -629,15 +699,31 @@ func (s *Store) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq
 		if err := tx.QueryRowContext(ctx, `SELECT latest_seq FROM rooms WHERE slug = ?`, norm).Scan(&latestSeq); err != nil {
 			return err
 		}
-		target := lastReadSeq
-		if target > latestSeq {
-			target = latestSeq
-		}
-		if target < curRead {
-			target = curRead
+		clamped := seq
+		if clamped > latestSeq {
+			clamped = latestSeq
 		}
 
-		if _, err := tx.ExecContext(ctx, `UPDATE members SET last_read_seq = ?, last_seen_at = ? WHERE member_id = ?`, target, now, memberID); err != nil {
+		targetRead := curRead
+		targetDelivered := curDelivered
+		if advanceRead {
+			if clamped > targetRead {
+				targetRead = clamped
+			}
+			if targetRead > targetDelivered {
+				targetDelivered = targetRead
+			}
+		} else {
+			if clamped > targetDelivered {
+				targetDelivered = clamped
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE members
+			SET last_read_seq = ?, last_delivered_seq = ?, last_seen_at = ?
+			WHERE member_id = ?
+		`, targetRead, targetDelivered, now, memberID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -695,12 +781,18 @@ func (s *Store) DisconnectMCPSession(ctx context.Context, sessionID string) ([]d
 	return affected, err
 }
 
-// ReapStaleMembers degrades silent AI members (not currently holding active waiters):
-// online/thinking/listening -> idle after idleAfter; idle -> offline after offlineAfter.
-func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters map[string]bool, idleAfter, offlineAfter time.Duration) ([]domain.Member, error) {
+// ReapStaleMembers degrades silent AI members (not currently holding active waiters).
+// Members backed by an active MCP session/bridge pipe never drop to offline while connected,
+// and explicit working status stays active for an extended window while coding or running tests.
+func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters, activeSessions map[string]bool, idleAfter, offlineAfter time.Duration) ([]domain.Member, error) {
 	now := time.Now().UTC()
 	idleCutoff := now.Add(-idleAfter)
 	offlineCutoff := now.Add(-offlineAfter)
+	workingTimeout := offlineAfter * 3
+	if workingTimeout < 15*time.Minute {
+		workingTimeout = 15 * time.Minute
+	}
+	workingCutoff := now.Add(-workingTimeout)
 
 	s.writeMu.Lock()
 	var changed []domain.Member
@@ -729,16 +821,31 @@ func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters map[string]b
 			if activeWaiters[m.MemberID] {
 				continue
 			}
+			sessionAlive := m.MCPSessionID != "" && activeSessions[m.MCPSessionID]
 			var next domain.MemberStatus
 			switch m.Status {
+			case domain.StatusWorking:
+				if sessionAlive {
+					if m.LastSeenAt.Before(workingCutoff) {
+						next = domain.StatusIdle
+					}
+				} else if m.LastSeenAt.Before(offlineCutoff) {
+					next = domain.StatusOffline
+				} else if m.LastSeenAt.Before(workingCutoff) || m.LastSeenAt.Before(idleCutoff) {
+					next = domain.StatusIdle
+				}
 			case domain.StatusOnline, domain.StatusThinking, domain.StatusListening:
-				if m.LastSeenAt.Before(offlineCutoff) {
+				if sessionAlive {
+					if m.LastSeenAt.Before(idleCutoff) {
+						next = domain.StatusIdle
+					}
+				} else if m.LastSeenAt.Before(offlineCutoff) {
 					next = domain.StatusOffline
 				} else if m.LastSeenAt.Before(idleCutoff) {
 					next = domain.StatusIdle
 				}
 			case domain.StatusIdle:
-				if m.LastSeenAt.Before(offlineCutoff) {
+				if !sessionAlive && m.LastSeenAt.Before(offlineCutoff) {
 					next = domain.StatusOffline
 				}
 			}
@@ -755,8 +862,9 @@ func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters map[string]b
 	return changed, err
 }
 
-// EnterWait coalesces setting status='listening' and advancing last_read_seq into one write,
-// skipping SQLite writes completely when already listening with a fresh heartbeat and read cursor.
+// EnterWait coalesces setting status='listening' and advancing last_delivered_seq into one write,
+// skipping SQLite writes completely when already listening with a fresh heartbeat and delivered cursor.
+// It never advances last_read_seq.
 func (s *Store) EnterWait(ctx context.Context, slug, memberID string, afterSeq int64) (member domain.Member, statusChanged bool, activeChanged bool, err error) {
 	norm, err := domain.ValidateSlug(slug)
 	if err != nil {
@@ -780,15 +888,15 @@ func (s *Store) EnterWait(ctx context.Context, slug, memberID string, afterSeq i
 		defer func() { _ = tx.Rollback() }()
 
 		var (
-			prevStatus  string
-			removed     int
-			curRead     int64
-			lastSeenStr string
+			prevStatus   string
+			removed      int
+			curDelivered int64
+			lastSeenStr  string
 		)
 		err = tx.QueryRowContext(ctx, `
-			SELECT status, removed, last_read_seq, last_seen_at
+			SELECT status, removed, last_delivered_seq, last_seen_at
 			FROM members WHERE room_slug = ? AND member_id = ?
-		`, norm, memberID).Scan(&prevStatus, &removed, &curRead, &lastSeenStr)
+		`, norm, memberID).Scan(&prevStatus, &removed, &curDelivered, &lastSeenStr)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NewError(domain.ErrMemberNotFound, "member not found in room", "Call join_room first.")
 		}
@@ -803,16 +911,16 @@ func (s *Store) EnterWait(ctx context.Context, slug, memberID string, afterSeq i
 		if err := tx.QueryRowContext(ctx, `SELECT latest_seq FROM rooms WHERE slug = ?`, norm).Scan(&latestSeq); err != nil {
 			return err
 		}
-		targetRead := afterSeq
-		if targetRead > latestSeq {
-			targetRead = latestSeq
+		targetDelivered := afterSeq
+		if targetDelivered > latestSeq {
+			targetDelivered = latestSeq
 		}
-		if targetRead < curRead {
-			targetRead = curRead
+		if targetDelivered < curDelivered {
+			targetDelivered = curDelivered
 		}
 
 		lastSeen := parseTime(lastSeenStr)
-		if prevStatus == string(domain.StatusListening) && targetRead == curRead && nowTime.Sub(lastSeen) < 15*time.Second {
+		if prevStatus == string(domain.StatusListening) && targetDelivered == curDelivered && nowTime.Sub(lastSeen) < 15*time.Second {
 			return nil
 		}
 
@@ -820,9 +928,9 @@ func (s *Store) EnterWait(ctx context.Context, slug, memberID string, afterSeq i
 		activeChanged = !domain.MemberStatus(prevStatus).IsActive()
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
-			SET status = 'listening', last_read_seq = ?, last_seen_at = ?
+			SET status = 'listening', last_delivered_seq = ?, last_seen_at = ?
 			WHERE member_id = ?
-		`, targetRead, now, memberID); err != nil {
+		`, targetDelivered, now, memberID); err != nil {
 			return err
 		}
 		wrote = true

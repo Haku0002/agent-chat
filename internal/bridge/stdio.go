@@ -238,13 +238,24 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 			return
 		}
 		sessMu.Lock()
-		changed := sessionID != newSID
+		prevSID := sessionID
+		hasInit := len(initPayload) > 0
+		changed := prevSID != newSID
 		sessionID = newSID
 		sessMu.Unlock()
 		if changed {
 			startSSE(newSID)
 			if replaySubs {
 				resubscribeAll(newSID)
+			}
+			if prevSID != "" && hasInit {
+				// Notify connected MCP clients to refresh tool schemas after a Hub restart.
+				if notif, err := json.Marshal(mcpserver.JSONRPCNotification{
+					JSONRPC: "2.0",
+					Method:  "notifications/tools/list_changed",
+				}); err == nil {
+					_ = writeLine(notif)
+				}
 			}
 		}
 	}
@@ -285,6 +296,55 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 			adoptSession(newSID, true)
 		}
 	}
+
+	// Keep the MCP session heartbeat alive while the stdio pipe remains open so agents
+	// editing code or running long test suites are never misclassified as offline.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		hbBody := []byte(`{"jsonrpc":"2.0","id":"__agentchat_hb","method":"ping"}`)
+		for {
+			select {
+			case <-bridgeCtx.Done():
+				return
+			case <-ticker.C:
+				sid := getSessionID()
+				if sid == "" {
+					continue
+				}
+				hbCtx, hbCancel := context.WithTimeout(bridgeCtx, 3*time.Second)
+				req, err := http.NewRequestWithContext(hbCtx, http.MethodPost, hubURL+"/mcp", bytes.NewReader(hbBody))
+				if err == nil {
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json")
+					req.Header.Set(mcpserver.SessionHeader, sid)
+					if cfg.Token != "" {
+						req.Header.Set("Authorization", "Bearer "+cfg.Token)
+					}
+					resp, err := httpClient.Do(req)
+					if err == nil {
+						newSID := resp.Header.Get(mcpserver.SessionHeader)
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+						if newSID != "" {
+							adoptSession(newSID, true)
+						}
+					} else if cfg.AutoStart && bridgeCtx.Err() == nil {
+						if ensureErr := EnsureHubRunning(hbCtx, AutoStartConfig{
+							HubURL: hubURL,
+							Token:  cfg.Token,
+							DBPath: cfg.DBPath,
+						}); ensureErr == nil {
+							reinitializeSession(hbCtx, sid)
+						}
+					}
+				}
+				hbCancel()
+			}
+		}
+	}()
 
 	forwardRequest := func(reqCtx context.Context, rawLine []byte, isInit bool) {
 		var rpcReq mcpserver.JSONRPCRequest

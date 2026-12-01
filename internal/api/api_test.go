@@ -154,6 +154,30 @@ func TestMCPStreamableHTTPAndWebSocketLivePush(t *testing.T) {
 		t.Fatalf("expected 17 MCP tools, got %d", len(tools))
 	}
 
+	var postMsgProps map[string]any
+	for _, rawTool := range tools {
+		tool, _ := rawTool.(map[string]any)
+		if tool["name"] == "post_message" {
+			schema, _ := tool["inputSchema"].(map[string]any)
+			postMsgProps, _ = schema["properties"].(map[string]any)
+			break
+		}
+	}
+	if postMsgProps == nil {
+		t.Fatalf("tools/list missing post_message inputSchema.properties")
+	}
+	for _, field := range []string{"commit_sha", "review_status", "abort_if_stale", "abort_if_human"} {
+		if _, ok := postMsgProps[field]; !ok {
+			t.Fatalf("post_message inputSchema.properties missing %q: %+v", field, postMsgProps)
+		}
+	}
+	if rsMap, ok := postMsgProps["review_status"].(map[string]any); !ok || rsMap["type"] != "string" {
+		t.Fatalf("unexpected post_message review_status schema: %+v", postMsgProps["review_status"])
+	}
+	if ahMap, ok := postMsgProps["abort_if_human"].(map[string]any); !ok || ahMap["type"] != "boolean" {
+		t.Fatalf("unexpected post_message abort_if_human schema: %+v", postMsgProps["abort_if_human"])
+	}
+
 	// MCP join_room.
 	_, joinOut := mcpCall(t, ts.URL, sid, map[string]any{
 		"jsonrpc": "2.0",
@@ -279,5 +303,114 @@ func TestHumanNicknameRoomTitleArchiveAndSearchAPI(t *testing.T) {
 	_ = resp.Body.Close()
 	if len(searchOut.Messages) != 1 || searchOut.Messages[0].CommitSHA != "deadbeef42" || searchOut.Messages[0].AuthorName != "Haku" {
 		t.Fatalf("unexpected search result: %+v", searchOut)
+	}
+}
+
+func TestWorkingStatusPingSessionKeepaliveAndReadHeartbeat(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx := context.Background()
+
+	// Initialize MCP session.
+	resp, _ := mcpCall(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	sid := resp.Header.Get(mcpserver.SessionHeader)
+	if sid == "" {
+		t.Fatalf("missing session header")
+	}
+
+	// Join room & set status='working'.
+	_, joinOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "join_room",
+			"arguments": map[string]any{
+				"room":             "general",
+				"agent_name":       "Codex-Coder",
+				"role":             "Lead Developer (Very Long Project Workspace Title)",
+				"conversation_ref": "conv-codex-work",
+			},
+		},
+	})
+	joinText := joinOut["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	var joinRes domain.JoinRoomResult
+	if err := json.Unmarshal([]byte(joinText), &joinRes); err != nil {
+		t.Fatalf("unmarshal join: %v", err)
+	}
+
+	_, statusOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "set_status",
+			"arguments": map[string]any{
+				"room":      "general",
+				"member_id": joinRes.Member.MemberID,
+				"status":    "working",
+			},
+		},
+	})
+	if statusOut["error"] != nil {
+		t.Fatalf("set_status working failed: %v", statusOut)
+	}
+
+	// MCP ping keeps session alive cleanly.
+	_, pingOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "__agentchat_hb",
+		"method":  "ping",
+	})
+	if pingOut["error"] != nil {
+		t.Fatalf("ping failed: %v", pingOut)
+	}
+
+	// read_messages(member_id=...) also succeeds and touches member heartbeat.
+	_, readOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "read_messages",
+			"arguments": map[string]any{
+				"room":      "general",
+				"member_id": joinRes.Member.MemberID,
+			},
+		},
+	})
+	if readOut["error"] != nil {
+		t.Fatalf("read_messages with member_id failed: %v", readOut)
+	}
+
+	_, members, err := svc.WhoIsOnline(ctx, "general")
+	if err != nil || len(members) != 1 || members[0].Status != domain.StatusWorking {
+		t.Fatalf("expected Codex-Coder status=working, got %+v err=%v", members, err)
+	}
+
+	// Posting a normal message ("Going to edit code") must preserve explicit 'working' status!
+	_, postOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "post_message",
+			"arguments": map[string]any{
+				"room":      "general",
+				"member_id": joinRes.Member.MemberID,
+				"content":   "Heading off to run tests while remaining working.",
+			},
+		},
+	})
+	if postOut["error"] != nil {
+		t.Fatalf("post_message while working failed: %v", postOut)
+	}
+	_, membersAfterPost, err := svc.WhoIsOnline(ctx, "general")
+	if err != nil || len(membersAfterPost) != 1 || membersAfterPost[0].Status != domain.StatusWorking {
+		t.Fatalf("expected status=working preserved across post_message, got %+v err=%v", membersAfterPost, err)
 	}
 }

@@ -176,6 +176,209 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ chart, theme }) => {
 
 const MENTION_SPLIT_RE = /(@[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
 
+interface MdastPosition {
+  start?: { offset?: number };
+  end?: { offset?: number };
+}
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  url?: string;
+  title?: string | null;
+  children?: MdastNode[];
+  position?: MdastPosition;
+}
+
+const BARE_AUTOLINK_PREFIX_RE = /^(?:https?:\/\/|www\.)/i;
+const NON_ASCII_OR_WS_RE = /[^\x21-\x7e]/;
+const VALID_BARE_URL_RE =
+  /^(?:https?:\/\/(?:localhost|[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9-]+)+)|www\.[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+)?(?:[/?#]|$)/i;
+const TRAILING_PUNCT_RE = /^[!"',.:;?]/;
+const EMBEDDED_URL_CANDIDATE_RE = /(https?:\/\/|www\.)([^\t\n\r ]+)/gi;
+const CLOSING_TO_OPENING: Record<string, string> = {
+  ")": "(",
+  "]": "[",
+  ">": "<",
+  "}": "{",
+};
+
+function countChar(str: string, ch: string): number {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === ch) count++;
+  }
+  return count;
+}
+
+function isBareAutolink(node: MdastNode): { child: MdastNode; isWww: boolean } | null {
+  if (node.type !== "link" || node.title != null || !Array.isArray(node.children) || node.children.length !== 1) {
+    return null;
+  }
+  const child = node.children[0];
+  if (!child || child.type !== "text" || typeof child.value !== "string" || typeof node.url !== "string") {
+    return null;
+  }
+  // Explicit `[label](url)` and `<url>` links wrap their label with syntax tokens,
+  // whereas GFM bare autolinks share the exact byte span of their single text child.
+  if (node.position && child.position) {
+    if (
+      node.position.start?.offset !== child.position.start?.offset ||
+      node.position.end?.offset !== child.position.end?.offset
+    ) {
+      return null;
+    }
+  }
+
+  const text = child.value;
+  if (!BARE_AUTOLINK_PREFIX_RE.test(text)) {
+    return null;
+  }
+
+  const url = node.url;
+  const isWww = /^www\./i.test(text);
+  if (url === text) {
+    return { child, isWww: false };
+  }
+  if (isWww && url === `http://${text}`) {
+    return { child, isWww: true };
+  }
+  try {
+    const decoded = decodeURI(url);
+    if (decoded === text) {
+      return { child, isWww: false };
+    }
+    if (isWww && decoded === `http://${text}`) {
+      return { child, isWww: true };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function splitBareAutolinkSuffix(
+  rawText: string,
+  trimTrailingPunctOnAsciiEnd = false,
+): { cleanText: string; suffix: string } | null {
+  const nonAsciiIdx = rawText.search(NON_ASCII_OR_WS_RE);
+  let end = nonAsciiIdx === -1 ? rawText.length : nonAsciiIdx;
+  const hitBoundary = nonAsciiIdx !== -1 || trimTrailingPunctOnAsciiEnd;
+
+  while (end > 0) {
+    const ch = rawText[end - 1];
+    if (!ch) break;
+    const openCh = CLOSING_TO_OPENING[ch];
+    if (openCh) {
+      const slice = rawText.slice(0, end);
+      if (countChar(slice, ch) > countChar(slice, openCh)) {
+        end--;
+        continue;
+      }
+      break;
+    }
+    if (hitBoundary && TRAILING_PUNCT_RE.test(ch)) {
+      end--;
+      continue;
+    }
+    break;
+  }
+
+  if (end === rawText.length) {
+    return null;
+  }
+
+  const cleanText = rawText.slice(0, end);
+  const suffix = rawText.slice(end);
+  if (!cleanText || !suffix || !VALID_BARE_URL_RE.test(cleanText)) {
+    return null;
+  }
+  return { cleanText, suffix };
+}
+
+function splitEmbeddedBareUrls(suffix: string): MdastNode[] {
+  if (!/https?:\/\/|www\./i.test(suffix)) {
+    return [{ type: "text", value: suffix }];
+  }
+
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  EMBEDDED_URL_CANDIDATE_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = EMBEDDED_URL_CANDIDATE_RE.exec(suffix)) !== null) {
+    const idx = match.index;
+    if (idx < cursor) continue;
+    if (idx > 0 && /[\da-zA-Z]/.test(suffix[idx - 1] ?? "")) {
+      continue;
+    }
+
+    const candidate = match[0];
+    const trimmed = splitBareAutolinkSuffix(candidate, true);
+    const cleanText = trimmed ? trimmed.cleanText : candidate;
+    if (!VALID_BARE_URL_RE.test(cleanText)) {
+      continue;
+    }
+
+    if (idx > cursor) {
+      nodes.push({ type: "text", value: suffix.slice(cursor, idx) });
+    }
+    const isWww = /^www\./i.test(cleanText);
+    nodes.push({
+      type: "link",
+      title: null,
+      url: isWww ? `http://${cleanText}` : cleanText,
+      children: [{ type: "text", value: cleanText }],
+    });
+
+    cursor = idx + cleanText.length;
+    EMBEDDED_URL_CANDIDATE_RE.lastIndex = cursor;
+  }
+
+  if (cursor === 0) {
+    return [{ type: "text", value: suffix }];
+  }
+  if (cursor < suffix.length) {
+    nodes.push({ type: "text", value: suffix.slice(cursor) });
+  }
+  return nodes;
+}
+
+function trimAutolinksInNode(parent: MdastNode): void {
+  const children = parent.children;
+  if (!Array.isArray(children) || children.length === 0) return;
+
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child) continue;
+
+    const autolink = isBareAutolink(child);
+    if (autolink) {
+      const textNode = autolink.child;
+      const split = splitBareAutolinkSuffix(textNode.value ?? "");
+      if (split) {
+        textNode.value = split.cleanText;
+        child.url = autolink.isWww ? `http://${split.cleanText}` : split.cleanText;
+        const suffixNodes = splitEmbeddedBareUrls(split.suffix);
+        children.splice(i + 1, 0, ...suffixNodes);
+        i += suffixNodes.length;
+        continue;
+      }
+    }
+
+    if (Array.isArray(child.children)) {
+      trimAutolinksInNode(child);
+    }
+  }
+}
+
+/** Remark plugin that trims swallowed non-ASCII/CJK punctuation and unmatched trailing ASCII brackets from GFM bare autolinks. */
+export function remarkTrimCjkAutolinks() {
+  return (tree: MdastNode): void => {
+    trimAutolinksInNode(tree);
+  };
+}
+
 function highlightMentionsInNode(node: React.ReactNode, keyPrefix: string): React.ReactNode {
   if (typeof node === "string") {
     if (!node.includes("@")) return node;
@@ -260,7 +463,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
   return (
     <div className="md-content">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
+        remarkPlugins={[remarkGfm, remarkTrimCjkAutolinks, remarkMath]}
         rehypePlugins={[rehypeKatex, [rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         components={components}
       >

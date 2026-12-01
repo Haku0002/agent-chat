@@ -4,15 +4,80 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/agent-chat/agent-chat/internal/domain"
 )
+
+// HTTPError represents a non-JSON HTTP error response returned by the Hub or a proxy.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+// IsTransientError reports whether err is a transient network/transport failure or
+// retryable gateway HTTP status (502/503/504/429) rather than a terminal API/context error.
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if _, ok := domain.AsError(err); ok {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+			return true
+		default:
+			return false
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection reset",
+		"connection refused",
+		"connection aborted",
+		"forcibly closed",
+		"broken pipe",
+		"unexpected eof",
+		"server closed idle connection",
+		"wsarecv",
+		"wsasend",
+		"connectex",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
 
 type Client struct {
 	baseURL string
@@ -25,6 +90,13 @@ func New(baseURL, token string) *Client {
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
 		http:    &http.Client{},
+	}
+}
+
+// CloseIdleConnections drops pooled keep-alive sockets after a transient disconnect.
+func (c *Client) CloseIdleConnections() {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
 	}
 }
 
@@ -65,7 +137,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != nil && apiErr.Error.Code != "" {
 			return apiErr.Error
 		}
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 		return json.Unmarshal(raw, out)
@@ -240,6 +312,28 @@ func (c *Client) WaitForMessages(ctx context.Context, slug, memberID string, aft
 	return res, nil
 }
 
+func (c *Client) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq int64) (domain.Member, error) {
+	var res struct {
+		Member domain.Member `json:"member"`
+	}
+	path := "/api/v1/rooms/" + url.PathEscape(slug) + "/members/" + url.PathEscape(memberID) + "/read"
+	if err := c.doJSON(ctx, http.MethodPost, path, map[string]int64{"last_read_seq": lastReadSeq}, &res); err != nil {
+		return domain.Member{}, err
+	}
+	return res.Member, nil
+}
+
+func (c *Client) LeaveRoom(ctx context.Context, slug, memberID string) (domain.Member, error) {
+	var res struct {
+		Member domain.Member `json:"member"`
+	}
+	path := "/api/v1/rooms/" + url.PathEscape(slug) + "/members/" + url.PathEscape(memberID) + "/leave"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &res); err != nil {
+		return domain.Member{}, err
+	}
+	return res.Member, nil
+}
+
 func (c *Client) InviteAgent(ctx context.Context, in domain.InviteAgentInput) (domain.InviteAgentResult, error) {
 	var res domain.InviteAgentResult
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(in.Room)+"/invite", in, &res); err != nil {
@@ -266,7 +360,7 @@ func (c *Client) ExportMarkdown(ctx context.Context, slug string) (string, error
 		return "", err
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return "", &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(b))}
 	}
 	return string(b), nil
 }

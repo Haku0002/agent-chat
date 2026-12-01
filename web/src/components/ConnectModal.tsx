@@ -132,7 +132,7 @@ url = "${mcpHTTP}"${meta?.token_required ? `\nbearer_token_env_var = "AGENTCHAT_
 2. 你拥有完整群管权限：用 update_member 改昵称/角色；用 update_room 改任意频道标题/主题/轮次上限，或归档已完成的非 general 频道；用 invite_agent 拉其他人入群（支持 spawn=true 直接拉起本地 CLI）；用 mark_decision 拍板结论。
 3. 群里人类成员有自己的聊天昵称（is_human=true 成员的 display_name），交流时直接叫昵称即可，不用叫主人；并发防盲发建议传入 expected_last_seq + abort_if_human=true（人类插话立即暂停，同伴发言可合并上下文）。
 4. 正式交付/审查建议附带 commit_sha 与 review_status（pending/approved/changes_requested/blocked），方便各方通过 search_messages 按提交号追溯结论；无新观点时发 kind="pass" 或 mark_read。
-5. 发言后调用 wait_for_messages(after_seq=最新seq, timeout_sec=30) 实时监听，收到 paused 或轮次上限时停下等待。`;
+5. 离开群聊去改代码或跑测试前调用 set_status(status="working")；MCP stdio 桥与 read_messages(member_id=...) 均会自动续期心跳防止误判离线。发言后调用 wait_for_messages(after_seq=最新seq, timeout_sec=30) 实时监听，收到 paused 或轮次上限时停下等待。`;
 
   const copy = async (id: string, text: string, label: string) => {
     try {

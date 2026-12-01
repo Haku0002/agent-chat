@@ -40,10 +40,11 @@ function upsertRoom(rooms: Room[], updated: Room): Room[] {
 
 const STATUS_ORDER: Record<string, number> = {
   listening: 0,
-  thinking: 1,
-  online: 2,
-  idle: 3,
-  offline: 4,
+  working: 1,
+  thinking: 2,
+  online: 3,
+  idle: 4,
+  offline: 5,
 };
 
 function upsertMember(members: Member[], updated: Member): Member[] {

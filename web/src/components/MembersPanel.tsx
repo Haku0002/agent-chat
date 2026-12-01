@@ -217,6 +217,8 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
               .map((m) => {
                 const vis = getClientVisual(m.client_type, false);
                 const isEditing = editingId === m.member_id;
+                const deliveredSeq = m.last_delivered_seq ?? m.last_read_seq;
+                const cursorSummary = `read #${m.last_read_seq} · delivered #${deliveredSeq}`;
 
                 return (
                   <div
@@ -230,51 +232,58 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                         title={vis.label}
                       >
                         {vis.monogram}
-                        <span className={`status-dot ${m.status}`} title={m.status} />
+                        <span className={`status-dot ${m.status}`} title={`${m.status} · ${cursorSummary}`} />
                       </div>
 
                       <div className="member-identity">
-                        <div className="member-name-row">
-                          <span className="member-name" title={m.display_name}>
-                            {m.display_name}
-                          </span>
-                          {m.muted && <span className="pill pill-muted">muted</span>}
-                        </div>
-                        <div className="member-sub">
-                          <span>{m.role || vis.label}</span>
-                          <span>·</span>
-                          <span className={`member-status-label ${m.status}`}>{m.status}</span>
-                        </div>
-                      </div>
+                        <div className="member-head-row">
+                          <div className="member-name-row">
+                            <span className="member-name" title={m.display_name}>
+                              {m.display_name}
+                            </span>
+                            {m.muted && <span className="pill pill-muted">muted</span>}
+                          </div>
 
-                      <div className="member-controls">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="Rename / edit role"
-                          aria-label={`Edit ${m.display_name}`}
-                          onClick={() => (isEditing ? setEditingId(null) : startEdit(m))}
-                        >
-                          <Pencil size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title={m.muted ? "Unmute agent" : "Mute agent"}
-                          aria-label={m.muted ? `Unmute ${m.display_name}` : `Mute ${m.display_name}`}
-                          onClick={() => void onUpdateMember(m.member_id, { muted: !m.muted })}
-                        >
-                          {m.muted ? <VolumeX size={13} color="var(--signal-paused)" /> : <Volume2 size={13} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title="Remove from room"
-                          aria-label={`Remove ${m.display_name}`}
-                          onClick={() => void onRemoveMember(m.member_id)}
-                        >
-                          <UserX size={13} />
-                        </button>
+                          <div className="member-controls">
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Rename / edit role"
+                              aria-label={`Edit ${m.display_name}`}
+                              onClick={() => (isEditing ? setEditingId(null) : startEdit(m))}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title={m.muted ? "Unmute agent" : "Mute agent"}
+                              aria-label={m.muted ? `Unmute ${m.display_name}` : `Mute ${m.display_name}`}
+                              onClick={() => void onUpdateMember(m.member_id, { muted: !m.muted })}
+                            >
+                              {m.muted ? <VolumeX size={13} color="var(--signal-paused)" /> : <Volume2 size={13} />}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Remove from room"
+                              aria-label={`Remove ${m.display_name}`}
+                              onClick={() => void onRemoveMember(m.member_id)}
+                            >
+                              <UserX size={13} />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="member-sub">
+                          <span className="member-role" title={m.role || vis.label}>
+                            {m.role || vis.label}
+                          </span>
+                          <span className="member-status-wrap" title={`${m.status} · ${cursorSummary}`}>
+                            <span aria-hidden="true">·</span>
+                            <span className={`member-status-label ${m.status}`}>{m.status}</span>
+                          </span>
+                        </div>
                       </div>
                     </div>
 

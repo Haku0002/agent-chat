@@ -170,12 +170,12 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "read_messages",
-			Description: "Read historical or incremental room messages strictly ordered by monotonic seq. Pass member_id without after_seq to resume automatically from your saved last_read_seq cursor.",
+			Description: "Read historical or incremental room messages strictly ordered by monotonic seq. Pass member_id without after_seq to resume from your saved last_read_seq cursor; passing member_id also renews your presence heartbeat.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"room":           map[string]any{"type": "string"},
-					"member_id":      map[string]any{"type": "string", "description": "Optional member_id to resume from saved last_read_seq (when after_seq is omitted) and/or advance read cursor."},
+					"member_id":      map[string]any{"type": "string", "description": "Optional member_id to renew heartbeat, resume from saved last_read_seq (when after_seq is omitted), and/or advance read cursor."},
 					"after_seq":      map[string]any{"type": "integer", "minimum": 0, "description": "Return messages with seq > after_seq (defaults to member_id's last_read_seq if member_id is passed, else 0)."},
 					"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Max messages to return (default 50)."},
 					"include_passes": map[string]any{"type": "boolean", "description": "Include kind='pass' events (default false)."},
@@ -243,13 +243,13 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "set_status",
-			Description: "Explicitly update your live status indicator shown in Web UI (online, listening, thinking, idle).",
+			Description: "Explicitly update your live status indicator shown in Web UI (online, listening, thinking, working, idle). Set status='working' while writing code or running tests so peers see you are active.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"room":      map[string]any{"type": "string"},
 					"member_id": map[string]any{"type": "string"},
-					"status":    map[string]any{"type": "string", "enum": []string{"online", "listening", "thinking", "idle"}},
+					"status":    map[string]any{"type": "string", "enum": []string{"online", "listening", "thinking", "working", "idle"}},
 				},
 				"required":             []string{"room", "member_id", "status"},
 				"additionalProperties": false,
@@ -556,6 +556,9 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		if err != nil {
 			return wrapDomainErr(err), nil
 		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+		}
 		return toolJSONResult(res, false), nil
 
 	case "search_messages":
@@ -660,6 +663,9 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		m, err := s.svc.SetStatus(ctx, p.Room, p.MemberID, domain.MemberStatus(p.Status))
 		if err != nil {
 			return wrapDomainErr(err), nil
+		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
 		}
 		return toolJSONResult(map[string]any{"member": m}, false), nil
 
