@@ -1,0 +1,23 @@
+# Binaries
+/agentroom
+/agentroom.exe
+/agent-chat
+/agent-chat.exe
+*.exe
+*.test
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend build artifacts & deps
+web/node_modules/
+web/dist/
+internal/webui/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

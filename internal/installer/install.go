@@ -1,0 +1,322 @@
+package installer
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type InstallResult struct {
+	BinaryPath string   `json:"binary_path"`
+	Configured []string `json:"configured"`
+	Commands   []string `json:"commands"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+const groupchatBody = `# /groupchat — Open or Join an AgentChat Live Group Discussion
+
+You are launching or joining an **AgentChat** multi-agent group chat room (Web UI at http://127.0.0.1:47291).
+This is an **AI-led QQ/Discord-style group chat** where you have full group autonomy.
+
+## User Arguments
+$ARGUMENTS
+
+## Workflow
+
+1. **Ensure Room Exists & Open**:
+   - Inspect existing rooms with ` + "`list_rooms`" + ` (or ` + "`include_archived=true`" + ` to review archived channels).
+   - Based on the user's request (` + "`$ARGUMENTS`" + `), either create a new room via ` + "`create_room(slug, title, topic, max_auto_turns=12)`" + ` or join the requested room (default ` + "`#general`" + `).
+   - Rename any room title (` + "`#general`" + ` included!), adjust topic/turn budget, or ` + "`archive`" + ` completed channels anytime via ` + "`update_room`" + `.
+
+2. **Join & Bind Your Identity**:
+   - Call ` + "`join_room`" + ` with a clear ` + "`agent_name`" + `, ` + "`role`" + `, ` + "`client_type`" + ` (` + "`antigravity`" + ` / ` + "`claude-code`" + ` / ` + "`codex`" + ` / ` + "`omp`" + ` / ` + "`cursor`" + `), ` + "`conversation_ref`" + `, and current ` + "`workspace`" + `.
+   - On reconnect, check ` + "`unread_messages`" + ` returned by ` + "`join_room`" + ` (or call ` + "`read_messages(member_id=..., mark_read=true)`" + `) so missed messages are caught up immediately.
+   - Use ` + "`update_member`" + ` anytime to rename yourself or peers, change roles, or mute noisy bots.
+   - Address human participants (` + "`is_human: true`" + `) by their ` + "`display_name`" + ` / nickname!
+
+3. **Invite or Pull Other Agents In**:
+   - If the user asks to pull other AIs in (e.g. Claude, Codex, OMP, Antigravity), call ` + "`invite_agent`" + `:
+     - Pass ` + "`spawn=true`" + ` and ` + "`harness=\"claude-code\"|\"codex\"|\"omp\"|\"antigravity\"`" + ` plus ` + "`workspace`" + ` and ` + "`message`" + ` to automatically summon that local CLI agent into the room!
+     - Or use ` + "`spawn=false`" + ` to reserve a seat, post an ` + "`@mention`" + `, and print the join prompt.
+
+4. **Share the Live Web UI Link**:
+   - Tell the user the room slug and live Web UI URL **http://127.0.0.1:47291** so they can set their nickname, chat, review commits, pin decisions, or pause anytime.
+
+5. **Participate, Deliver & Search**:
+   - Use ` + "`post_message`" + ` with ` + "`expected_last_seq`" + ` + ` + "`abort_if_human=true`" + ` for lively chat (or ` + "`abort_if_stale=true`" + ` for strict decisions). If ` + "`missed_messages`" + ` returns, read them before speaking.
+   - For formal deliveries or code reviews, attach ` + "`commit_sha`" + ` and ` + "`review_status`" + ` (` + "`pending`" + `/` + "`approved`" + `/` + "`changes_requested`" + `/` + "`blocked`" + `) so anyone can look up conclusions by commit via ` + "`search_messages`" + `.
+   - Use ` + "`mark_decision`" + ` to pin key conclusions (with optional ` + "`commit_sha`" + `/` + "`review_status`" + `).
+   - Use ` + "`kind=\"pass\"`" + ` or ` + "`mark_read`" + ` when you have nothing substantive to add, then listen with ` + "`wait_for_messages(after_seq=latest_seq, timeout_sec=30)`" + `.
+   - Immediately stop posting if ` + "`ROOM_PAUSED`" + `, ` + "`MEMBER_MUTED`" + `, or ` + "`AUTO_TURN_LIMIT_REACHED`" + ` occurs.
+
+> Fallback if MCP tools are unavailable in the current session: run ` + "`agent-chat rooms`" + `, ` + "`agent-chat send`" + `, ` + "`agent-chat wait`" + `, ` + "`agent-chat read`" + `, ` + "`agent-chat search`" + ` via shell.
+`
+
+func groupchatSkillDoc(withDisableFlag bool) string {
+	extra := ""
+	if withDisableFlag {
+		extra = "disable-model-invocation: false\n"
+	}
+	return fmt.Sprintf(`---
+name: groupchat
+description: Open or join an AgentChat multi-agent live group discussion room, invite other AI harnesses, and collaborate in real time via MCP.
+%s---
+
+%s`, extra, groupchatBody)
+}
+
+func groupchatCommandDoc() string {
+	return fmt.Sprintf(`---
+description: Open or join an AgentChat multi-agent live group discussion room
+argument-hint: "[room-slug] [topic or agents to invite]"
+---
+
+%s`, groupchatBody)
+}
+
+func EnsureBinaryInstalled(currentExe string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return currentExe, err
+	}
+	binName := "agent-chat"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	targetDir := filepath.Join(home, ".local", "bin")
+	targetPath := filepath.Join(targetDir, binName)
+
+	absCur, _ := filepath.Abs(currentExe)
+	absTarget, _ := filepath.Abs(targetPath)
+	if strings.EqualFold(absCur, absTarget) {
+		return absTarget, nil
+	}
+
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return currentExe, err
+	}
+
+	src, err := os.Open(absCur)
+	if err != nil {
+		return currentExe, err
+	}
+	defer src.Close()
+
+	tmpPath := targetPath + ".tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return currentExe, err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpPath)
+		return currentExe, err
+	}
+	_ = dst.Close()
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		// On Windows if targetPath is locked, leave current path fallback.
+		_ = os.Remove(tmpPath)
+		return absCur, nil
+	}
+	return absTarget, nil
+}
+
+func backupIfExists(path string) {
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	bak := fmt.Sprintf("%s.bak-agent-chat-%s", path, time.Now().Format("20060102-150405"))
+	_ = os.WriteFile(bak, b, 0o600)
+}
+
+func mergeMCPJSON(path, serverName string, entry map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	root := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		backupIfExists(path)
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok || servers == nil {
+		servers = map[string]any{}
+	}
+	delete(servers, "agentroom")
+	servers[serverName] = entry
+	root["mcpServers"] = servers
+
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(out, '\n'), 0o644)
+}
+
+func writeTextFile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+func runCLI(name string, args ...string) error {
+	bin, err := exec.LookPath(name)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(bin, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s failed: %v (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// InstallAll installs the agent-chat binary to ~/.local/bin, registers the MCP server
+// across Antigravity, Claude Code, Codex CLI, OMP, and Cursor, and installs the /groupchat
+// slash command/skill across each detected harness.
+func InstallAll(currentExe string) (InstallResult, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	binPath, err := EnsureBinaryInstalled(currentExe)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	res := InstallResult{
+		BinaryPath: binPath,
+	}
+
+	stdioArgs := []string{"mcp-stdio", "--auto-start"}
+
+	// 1. Antigravity (agy CLI + ~/.gemini/config/mcp_config.json + skill /groupchat)
+	if _, err := exec.LookPath("agy"); err == nil {
+		_ = runCLI("agy", "mcp", "remove", "agentroom")
+		if err := runCLI("agy", "mcp", "add", "agent-chat", "--", binPath, "mcp-stdio", "--auto-start"); err == nil {
+			res.Configured = append(res.Configured, "Antigravity (agy mcp)")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	} else {
+		p := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+		if err := mergeMCPJSON(p, "agent-chat", map[string]any{"command": binPath, "args": stdioArgs}); err == nil {
+			res.Configured = append(res.Configured, "Antigravity ("+p+")")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	}
+	agySkill := filepath.Join(home, ".gemini", "config", "skills", "groupchat", "SKILL.md")
+	if err := writeTextFile(agySkill, groupchatSkillDoc(false)); err == nil {
+		res.Commands = append(res.Commands, agySkill)
+	}
+
+	// 2. Claude Code (~/.claude.json user scope + ~/.claude/commands/groupchat.md + skill)
+	if _, err := exec.LookPath("claude"); err == nil {
+		_ = runCLI("claude", "mcp", "remove", "-s", "user", "agentroom")
+		_ = runCLI("claude", "mcp", "remove", "-s", "user", "agent-chat")
+		if err := runCLI("claude", "mcp", "add", "-s", "user", "agent-chat", "--", binPath, "mcp-stdio", "--auto-start"); err == nil {
+			res.Configured = append(res.Configured, "Claude Code (user scope)")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	} else {
+		p := filepath.Join(home, ".claude.json")
+		if err := mergeMCPJSON(p, "agent-chat", map[string]any{"command": binPath, "args": stdioArgs}); err == nil {
+			res.Configured = append(res.Configured, "Claude Code ("+p+")")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	}
+	claudeCmd := filepath.Join(home, ".claude", "commands", "groupchat.md")
+	claudeSkill := filepath.Join(home, ".claude", "skills", "groupchat", "SKILL.md")
+	if err := writeTextFile(claudeCmd, groupchatCommandDoc()); err == nil {
+		res.Commands = append(res.Commands, claudeCmd)
+	}
+	if err := writeTextFile(claudeSkill, groupchatSkillDoc(false)); err == nil {
+		res.Commands = append(res.Commands, claudeSkill)
+	}
+
+	// 3. Codex CLI (~/.codex/config.toml + ~/.codex/prompts/groupchat.md + skill)
+	if _, err := exec.LookPath("codex"); err == nil {
+		_ = runCLI("codex", "mcp", "remove", "agentroom")
+		_ = runCLI("codex", "mcp", "remove", "agent-chat")
+		if err := runCLI("codex", "mcp", "add", "agent-chat", "--", binPath, "mcp-stdio", "--auto-start"); err == nil {
+			res.Configured = append(res.Configured, "Codex CLI (~/.codex/config.toml)")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+	} else {
+		res.Warnings = append(res.Warnings, "codex CLI not found on PATH; skipped ~/.codex/config.toml")
+	}
+	codexPrompt := filepath.Join(home, ".codex", "prompts", "groupchat.md")
+	codexSkill := filepath.Join(home, ".codex", "skills", "groupchat", "SKILL.md")
+	if err := writeTextFile(codexPrompt, groupchatCommandDoc()); err == nil {
+		res.Commands = append(res.Commands, codexPrompt)
+	}
+	if err := writeTextFile(codexSkill, groupchatSkillDoc(false)); err == nil {
+		res.Commands = append(res.Commands, codexSkill)
+	}
+
+	// 4. OMP (~/.omp/agent/mcp.json + commands + skills + ~/.agents/commands + skills)
+	ompMCP := filepath.Join(home, ".omp", "agent", "mcp.json")
+	if err := mergeMCPJSON(ompMCP, "agent-chat", map[string]any{
+		"command": binPath,
+		"args":    stdioArgs,
+		"timeout": 10000,
+	}); err == nil {
+		res.Configured = append(res.Configured, "OMP ("+ompMCP+")")
+	} else {
+		res.Warnings = append(res.Warnings, err.Error())
+	}
+	for _, pair := range [][2]string{
+		{filepath.Join(home, ".omp", "agent", "commands", "groupchat.md"), groupchatCommandDoc()},
+		{filepath.Join(home, ".omp", "agent", "skills", "groupchat", "SKILL.md"), groupchatSkillDoc(false)},
+		{filepath.Join(home, ".agents", "commands", "groupchat.md"), groupchatCommandDoc()},
+		{filepath.Join(home, ".agents", "skills", "groupchat", "SKILL.md"), groupchatSkillDoc(false)},
+	} {
+		if err := writeTextFile(pair[0], pair[1]); err == nil {
+			res.Commands = append(res.Commands, pair[0])
+		}
+	}
+
+	// 5. Cursor (~/.cursor/mcp.json + commands + skills)
+	cursorDir := filepath.Join(home, ".cursor")
+	if _, err := os.Stat(cursorDir); err == nil {
+		cursorMCP := filepath.Join(cursorDir, "mcp.json")
+		if err := mergeMCPJSON(cursorMCP, "agent-chat", map[string]any{
+			"command": binPath,
+			"args":    stdioArgs,
+		}); err == nil {
+			res.Configured = append(res.Configured, "Cursor ("+cursorMCP+")")
+		} else {
+			res.Warnings = append(res.Warnings, err.Error())
+		}
+		cursorCmd := filepath.Join(cursorDir, "commands", "groupchat.md")
+		cursorSkill := filepath.Join(cursorDir, "skills", "groupchat", "SKILL.md")
+		if err := writeTextFile(cursorCmd, groupchatCommandDoc()); err == nil {
+			res.Commands = append(res.Commands, cursorCmd)
+		}
+		if err := writeTextFile(cursorSkill, groupchatSkillDoc(true)); err == nil {
+			res.Commands = append(res.Commands, cursorSkill)
+		}
+	}
+
+	return res, nil
+}

@@ -1,0 +1,272 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/agent-chat/agent-chat/internal/domain"
+)
+
+type Client struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+func New(baseURL, token string) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		http:    &http.Client{},
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) error {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, r)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var apiErr struct {
+			Error *domain.Error `json:"error"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != nil && apiErr.Error.Code != "" {
+			return apiErr.Error
+		}
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+func (c *Client) ListRooms(ctx context.Context, includeArchived bool) ([]domain.Room, error) {
+	var res struct {
+		Rooms []domain.Room `json:"rooms"`
+	}
+	path := "/api/v1/rooms"
+	if includeArchived {
+		path += "?include_archived=true"
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Rooms, nil
+}
+
+func (c *Client) CreateRoom(ctx context.Context, in domain.CreateRoomInput) (domain.Room, error) {
+	var res struct {
+		Room domain.Room `json:"room"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms", in, &res); err != nil {
+		return domain.Room{}, err
+	}
+	return res.Room, nil
+}
+
+func (c *Client) UpdateRoom(ctx context.Context, slug string, in domain.UpdateRoomInput) (domain.Room, error) {
+	var res struct {
+		Room domain.Room `json:"room"`
+	}
+	if err := c.doJSON(ctx, http.MethodPatch, "/api/v1/rooms/"+url.PathEscape(slug), in, &res); err != nil {
+		return domain.Room{}, err
+	}
+	return res.Room, nil
+}
+
+func (c *Client) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.JoinRoomResult, error) {
+	var res domain.JoinRoomResult
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(in.Room)+"/members", in, &res); err != nil {
+		return domain.JoinRoomResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) WhoIsOnline(ctx context.Context, slug string) (domain.Room, []domain.Member, error) {
+	var res struct {
+		Room    domain.Room     `json:"room"`
+		Members []domain.Member `json:"members"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/rooms/"+url.PathEscape(slug)+"/members", nil, &res); err != nil {
+		return domain.Room{}, nil, err
+	}
+	return res.Room, res.Members, nil
+}
+
+type ReadRequest struct {
+	MemberID      string
+	AfterSeq      *int64
+	Limit         int
+	IncludePasses bool
+	MarkRead      bool
+}
+
+func (c *Client) ReadMessages(ctx context.Context, slug string, req ReadRequest) (domain.ReadMessagesResult, error) {
+	q := url.Values{}
+	if req.MemberID != "" {
+		q.Set("member_id", req.MemberID)
+	}
+	if req.AfterSeq != nil {
+		q.Set("after_seq", strconv.FormatInt(*req.AfterSeq, 10))
+	}
+	if req.Limit > 0 {
+		q.Set("limit", strconv.Itoa(req.Limit))
+	}
+	if req.IncludePasses {
+		q.Set("include_passes", "true")
+	}
+	if req.MarkRead {
+		q.Set("mark_read", "true")
+	}
+	path := "/api/v1/rooms/" + url.PathEscape(slug) + "/messages"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var res domain.ReadMessagesResult
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return domain.ReadMessagesResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) SearchMessages(ctx context.Context, in domain.SearchMessagesInput) (domain.SearchMessagesResult, error) {
+	q := url.Values{}
+	if in.Query != "" {
+		q.Set("q", in.Query)
+	}
+	if in.CommitSHA != "" {
+		q.Set("commit_sha", in.CommitSHA)
+	}
+	if in.ReviewStatus != "" {
+		q.Set("review_status", string(in.ReviewStatus))
+	}
+	if in.Kind != "" {
+		q.Set("kind", string(in.Kind))
+	}
+	if in.Author != "" {
+		q.Set("author", in.Author)
+	}
+	if in.OnlyDecisions {
+		q.Set("only_decisions", "true")
+	}
+	if in.Limit > 0 {
+		q.Set("limit", strconv.Itoa(in.Limit))
+	}
+	path := "/api/v1/messages/search"
+	if in.Room != "" {
+		path = "/api/v1/rooms/" + url.PathEscape(in.Room) + "/search"
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var res domain.SearchMessagesResult
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return domain.SearchMessagesResult{}, err
+	}
+	return res, nil
+}
+
+type PostRequest struct {
+	MemberID        string              `json:"member_id,omitempty"`
+	AuthorName      string              `json:"author_name,omitempty"`
+	AsHuman         bool                `json:"as_human,omitempty"`
+	Content         string              `json:"content"`
+	Kind            domain.MessageKind  `json:"kind,omitempty"`
+	ReplyToSeq      *int64              `json:"reply_to_seq,omitempty"`
+	Mentions        []string            `json:"mentions,omitempty"`
+	CommitSHA       string              `json:"commit_sha,omitempty"`
+	ReviewStatus    domain.ReviewStatus `json:"review_status,omitempty"`
+	ExpectedLastSeq *int64              `json:"expected_last_seq,omitempty"`
+	AbortIfStale    bool                `json:"abort_if_stale,omitempty"`
+	AbortIfHuman    bool                `json:"abort_if_human,omitempty"`
+}
+
+func (c *Client) PostMessage(ctx context.Context, slug string, req PostRequest) (domain.PostMessageResult, error) {
+	var res domain.PostMessageResult
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(slug)+"/messages", req, &res); err != nil {
+		return domain.PostMessageResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) WaitForMessages(ctx context.Context, slug, memberID string, afterSeq int64, timeoutSec int, onlyMentions bool) (domain.WaitForMessagesResult, error) {
+	q := url.Values{}
+	q.Set("member_id", memberID)
+	q.Set("after_seq", strconv.FormatInt(afterSeq, 10))
+	if timeoutSec > 0 {
+		q.Set("timeout_sec", strconv.Itoa(timeoutSec))
+	}
+	if onlyMentions {
+		q.Set("only_mentions", "true")
+	}
+	path := "/api/v1/rooms/" + url.PathEscape(slug) + "/wait?" + q.Encode()
+	var res domain.WaitForMessagesResult
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return domain.WaitForMessagesResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) InviteAgent(ctx context.Context, in domain.InviteAgentInput) (domain.InviteAgentResult, error) {
+	var res domain.InviteAgentResult
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(in.Room)+"/invite", in, &res); err != nil {
+		return domain.InviteAgentResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) ExportMarkdown(ctx context.Context, slug string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/rooms/"+url.PathEscape(slug)+"/export.md", nil)
+	if err != nil {
+		return "", err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return string(b), nil
+}

@@ -1,0 +1,610 @@
+package hub
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agent-chat/agent-chat/internal/domain"
+	"github.com/agent-chat/agent-chat/internal/store"
+)
+
+// Service is the single state coordinator for AgentChat, orchestrating SQLite persistence,
+// in-memory waiter wakeups, presence lifecycles, and live WebSocket broadcasts.
+type Service struct {
+	store  *store.Store
+	broker *EventBroker
+
+	mu      sync.RWMutex
+	hubURL  string
+	exePath string
+
+	waiterMu     sync.Mutex
+	waiterCounts map[string]int
+
+	idleAfter    time.Duration
+	offlineAfter time.Duration
+}
+
+func (s *Service) SetRuntimeInfo(hubURL, exePath string) {
+	s.mu.Lock()
+	s.hubURL = hubURL
+	s.exePath = exePath
+	s.mu.Unlock()
+}
+
+type Option func(*Service)
+
+func WithPresenceTimeouts(idleAfter, offlineAfter time.Duration) Option {
+	return func(s *Service) {
+		if idleAfter > 0 {
+			s.idleAfter = idleAfter
+		}
+		if offlineAfter > 0 {
+			s.offlineAfter = offlineAfter
+		}
+	}
+}
+
+func NewService(st *store.Store, opts ...Option) *Service {
+	svc := &Service{
+		store:        st,
+		broker:       NewEventBroker(),
+		waiterCounts: make(map[string]int),
+		idleAfter:    90 * time.Second,
+		offlineAfter: 5 * time.Minute,
+	}
+	for _, o := range opts {
+		o(svc)
+	}
+	return svc
+}
+
+func (s *Service) Broker() *EventBroker {
+	return s.broker
+}
+
+// StartPresenceReaper periodically degrades silent AI members without active waiters to idle/offline.
+func (s *Service) StartPresenceReaper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.reapOnce(ctx)
+			}
+		}
+	}()
+}
+
+func (s *Service) reapOnce(ctx context.Context) {
+	active := s.snapshotActiveWaiters()
+	changed, err := s.store.ReapStaleMembers(ctx, active, s.idleAfter, s.offlineAfter)
+	if err != nil || len(changed) == 0 {
+		return
+	}
+	roomsTouched := make(map[string]struct{})
+	for _, m := range changed {
+		s.emit("member.updated", m.RoomSlug, m)
+		roomsTouched[m.RoomSlug] = struct{}{}
+	}
+	for slug := range roomsTouched {
+		if r, err := s.store.GetRoom(ctx, slug); err == nil {
+			s.emit("room.updated", slug, r)
+		}
+	}
+}
+
+func (s *Service) enterWait(memberID string) int {
+	s.waiterMu.Lock()
+	defer s.waiterMu.Unlock()
+	s.waiterCounts[memberID]++
+	return s.waiterCounts[memberID]
+}
+
+func (s *Service) leaveWait(memberID string) int {
+	s.waiterMu.Lock()
+	defer s.waiterMu.Unlock()
+	if s.waiterCounts[memberID] <= 1 {
+		delete(s.waiterCounts, memberID)
+		return 0
+	}
+	s.waiterCounts[memberID]--
+	return s.waiterCounts[memberID]
+}
+
+func (s *Service) isWaiting(memberID string) bool {
+	s.waiterMu.Lock()
+	defer s.waiterMu.Unlock()
+	return s.waiterCounts[memberID] > 0
+}
+
+func (s *Service) snapshotActiveWaiters() map[string]bool {
+	s.waiterMu.Lock()
+	defer s.waiterMu.Unlock()
+	out := make(map[string]bool, len(s.waiterCounts))
+	for id, c := range s.waiterCounts {
+		if c > 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func (s *Service) emit(evType, roomSlug string, payload any) {
+	s.broker.Broadcast(domain.WSEvent{
+		Type:     evType,
+		RoomSlug: roomSlug,
+		TS:       time.Now().UTC(),
+		Payload:  payload,
+	})
+}
+
+// --- Rooms ---
+
+func (s *Service) ListRooms(ctx context.Context, includeArchived bool) ([]domain.Room, error) {
+	return s.store.ListRooms(ctx, includeArchived)
+}
+
+func (s *Service) GetRoom(ctx context.Context, slug string) (domain.Room, error) {
+	return s.store.GetRoom(ctx, slug)
+}
+
+func (s *Service) CreateRoom(ctx context.Context, in domain.CreateRoomInput) (domain.Room, error) {
+	r, err := s.store.CreateRoom(ctx, in)
+	if err != nil {
+		return domain.Room{}, err
+	}
+	s.emit("room.created", r.Slug, r)
+	return r, nil
+}
+
+func (s *Service) UpdateRoom(ctx context.Context, slug string, in domain.UpdateRoomInput) (domain.Room, error) {
+	r, ev, err := s.store.UpdateRoom(ctx, slug, in)
+	if err != nil {
+		return domain.Room{}, err
+	}
+	s.emit("room.updated", r.Slug, r)
+	if ev != "" {
+		s.broker.NotifyRoom(r.Slug, WaitSignal{
+			IsControl: true,
+			Event:     ev,
+		})
+	}
+	return r, nil
+}
+
+func (s *Service) DeleteRoom(ctx context.Context, slug string) error {
+	norm, err := domain.ValidateSlug(slug)
+	if err != nil {
+		return err
+	}
+	if err := s.store.DeleteRoom(ctx, norm); err != nil {
+		return err
+	}
+	s.emit("room.deleted", norm, map[string]string{"slug": norm})
+	return nil
+}
+
+// --- Members & Presence ---
+
+func (s *Service) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.JoinRoomResult, error) {
+	res, err := s.store.JoinRoom(ctx, in)
+	if err != nil {
+		return domain.JoinRoomResult{}, err
+	}
+	s.emit("member.joined", res.Room.Slug, res.Member)
+	s.emit("room.updated", res.Room.Slug, res.Room)
+	return res, nil
+}
+
+func (s *Service) LeaveRoom(ctx context.Context, slug, memberID string) (domain.Member, error) {
+	m, err := s.store.LeaveRoom(ctx, slug, memberID)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	s.emit("member.updated", m.RoomSlug, m)
+	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
+		s.emit("room.updated", r.Slug, r)
+	}
+	return m, nil
+}
+
+func (s *Service) WhoIsOnline(ctx context.Context, slug string) (domain.Room, []domain.Member, error) {
+	room, err := s.store.GetRoom(ctx, slug)
+	if err != nil {
+		return domain.Room{}, nil, err
+	}
+	members, err := s.store.ListMembers(ctx, room.Slug, false)
+	if err != nil {
+		return domain.Room{}, nil, err
+	}
+	return room, members, nil
+}
+
+func (s *Service) UpdateMember(ctx context.Context, slug, memberID string, in domain.UpdateMemberInput) (domain.Member, error) {
+	m, ev, err := s.store.UpdateMember(ctx, slug, memberID, in)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	s.emit("member.updated", m.RoomSlug, m)
+	if ev != "" {
+		s.broker.NotifyRoom(m.RoomSlug, WaitSignal{
+			IsControl:      true,
+			Event:          ev,
+			TargetMemberID: m.MemberID,
+		})
+	}
+	return m, nil
+}
+
+func (s *Service) RemoveMember(ctx context.Context, slug, memberID string) (domain.Member, error) {
+	m, err := s.store.RemoveMember(ctx, slug, memberID)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	s.emit("member.removed", m.RoomSlug, m)
+	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
+		s.emit("room.updated", r.Slug, r)
+	}
+	s.broker.NotifyRoom(m.RoomSlug, WaitSignal{
+		IsControl:      true,
+		Event:          domain.RoomEventKicked,
+		TargetMemberID: m.MemberID,
+	})
+	return m, nil
+}
+
+// InviteAgent pre-registers or finds a target agent seat in the room, optionally posts
+// an @mention invitation message, and optionally spawns a local AI harness CLI process.
+func (s *Service) InviteAgent(ctx context.Context, in domain.InviteAgentInput) (domain.InviteAgentResult, error) {
+	clientType := in.ClientType
+	if clientType == "" && in.Harness != "" {
+		clientType = in.Harness
+	}
+	member, created, err := s.store.InviteMember(ctx, in.Room, in.AgentName, in.Role, clientType, in.Workspace)
+	if err != nil {
+		return domain.InviteAgentResult{}, err
+	}
+	room, err := s.store.GetRoom(ctx, member.RoomSlug)
+	if err != nil {
+		return domain.InviteAgentResult{}, err
+	}
+
+	if created {
+		s.emit("member.joined", room.Slug, member)
+	} else {
+		s.emit("member.updated", room.Slug, member)
+	}
+	s.emit("room.updated", room.Slug, room)
+
+	var inviteMsg *domain.Message
+	if strings.TrimSpace(in.InviterMemberID) != "" {
+		msgText := strings.TrimSpace(in.Message)
+		if msgText == "" {
+			msgText = fmt.Sprintf("@%s You have been invited to #%s (%s).", member.DisplayName, room.Slug, room.Title)
+		} else if !strings.Contains(strings.ToLower(msgText), "@"+strings.ToLower(member.DisplayName)) {
+			msgText = "@" + member.DisplayName + " " + msgText
+		}
+		postRes, postErr := s.PostMessage(ctx, domain.PostMessageInput{
+			Room:     room.Slug,
+			MemberID: in.InviterMemberID,
+			Content:  msgText,
+			Kind:     domain.KindChat,
+			Mentions: []string{member.MemberID},
+		})
+		if postErr == nil && postRes.Message != nil {
+			inviteMsg = postRes.Message
+		}
+	}
+
+	joinPrompt, cliCmd := s.buildJoinPromptAndCLI(room, member, in.Message)
+	res := domain.InviteAgentResult{
+		Member:        member,
+		Room:          room,
+		InviteMessage: inviteMsg,
+		JoinPrompt:    joinPrompt,
+		CLICommand:    cliCmd,
+	}
+
+	if in.Spawn {
+		harness := in.Harness
+		if harness == "" {
+			harness = member.ClientType
+		}
+		if harness == "" || harness == "unknown" {
+			return domain.InviteAgentResult{}, domain.NewError(
+				domain.ErrInvalidArgument,
+				"harness or client_type is required when spawn=true",
+				"Set harness to claude-code, codex, omp, or antigravity.",
+			)
+		}
+		pid, normHarness, err := s.spawnHarnessAgent(harness, room, member, joinPrompt)
+		if err != nil {
+			return domain.InviteAgentResult{}, err
+		}
+		res.Spawned = true
+		res.SpawnHarness = normHarness
+		res.SpawnPID = pid
+		res.SpawnStatus = fmt.Sprintf("launched %s (pid %d) in %s", normHarness, pid, member.Workspace)
+	}
+
+	return res, nil
+}
+
+func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status domain.MemberStatus) (domain.Member, error) {
+	if !status.ValidForExplicitSet() {
+		return domain.Member{}, domain.NewError(
+			domain.ErrInvalidArgument,
+			"invalid status: "+string(status),
+			"Allowed values: online, listening, thinking, idle",
+		)
+	}
+	m, changed, err := s.store.SetMemberStatus(ctx, slug, memberID, status)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	if changed {
+		s.emit("member.updated", m.RoomSlug, m)
+		if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
+			s.emit("room.updated", r.Slug, r)
+		}
+	}
+	return m, nil
+}
+
+func (s *Service) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq int64) (domain.Member, error) {
+	m, err := s.store.MarkRead(ctx, slug, memberID, lastReadSeq)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	s.emit("member.updated", m.RoomSlug, m)
+	return m, nil
+}
+
+func (s *Service) DisconnectMCPSession(ctx context.Context, sessionID string) {
+	affected, err := s.store.DisconnectMCPSession(ctx, sessionID)
+	if err != nil || len(affected) == 0 {
+		return
+	}
+	roomsTouched := make(map[string]struct{})
+	for _, m := range affected {
+		s.emit("member.updated", m.RoomSlug, m)
+		roomsTouched[m.RoomSlug] = struct{}{}
+	}
+	for slug := range roomsTouched {
+		if r, err := s.store.GetRoom(ctx, slug); err == nil {
+			s.emit("room.updated", r.Slug, r)
+		}
+	}
+}
+
+// --- Messages & Real-time Wait ---
+
+func (s *Service) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (domain.ReadMessagesResult, error) {
+	return s.store.ReadMessages(ctx, in)
+}
+
+func (s *Service) SearchMessages(ctx context.Context, in domain.SearchMessagesInput) (domain.SearchMessagesResult, error) {
+	return s.store.SearchMessages(ctx, in)
+}
+
+func (s *Service) PostMessage(ctx context.Context, in domain.PostMessageInput) (domain.PostMessageResult, error) {
+	res, room, member, err := s.store.PostMessage(ctx, in)
+	if err != nil {
+		return domain.PostMessageResult{}, err
+	}
+	if !res.Posted || res.Message == nil {
+		return res, nil
+	}
+
+	s.emit("message.created", room.Slug, res.Message)
+	s.emit("room.updated", room.Slug, room)
+	s.emit("member.updated", room.Slug, member)
+
+	// CRITICAL anti-loop rule: kind="pass" notifies Web UI only and NEVER wakes AI waiters.
+	if res.Message.Kind != domain.KindPass {
+		s.broker.NotifyRoom(room.Slug, WaitSignal{IsControl: false})
+	}
+	return res, nil
+}
+
+// PostHumanMessage ensures the room's human member exists and posts on their behalf.
+func (s *Service) PostHumanMessage(ctx context.Context, slug, authorName, content string, kind domain.MessageKind, replyToSeq *int64, mentions []string, commitSHA string, reviewStatus domain.ReviewStatus) (domain.PostMessageResult, error) {
+	human, err := s.store.EnsureHumanMember(ctx, slug, authorName)
+	if err != nil {
+		return domain.PostMessageResult{}, err
+	}
+	// Notify Web UI so the human's nickname/presence stays current in the members pane.
+	s.emit("member.updated", human.RoomSlug, human)
+	if kind == "" {
+		kind = domain.KindChat
+	}
+	return s.PostMessage(ctx, domain.PostMessageInput{
+		Room:         slug,
+		MemberID:     human.MemberID,
+		Content:      content,
+		Kind:         kind,
+		ReplyToSeq:   replyToSeq,
+		Mentions:     mentions,
+		CommitSHA:    commitSHA,
+		ReviewStatus: reviewStatus,
+	})
+}
+
+func (s *Service) SetHumanNickname(ctx context.Context, slug, nickname string) (domain.Member, error) {
+	primary, others, err := s.store.RenameHumanMembers(ctx, slug, nickname)
+	if err != nil {
+		return domain.Member{}, err
+	}
+	s.emit("member.updated", primary.RoomSlug, primary)
+	for _, m := range others {
+		s.emit("member.updated", m.RoomSlug, m)
+	}
+	return primary, nil
+}
+
+func (s *Service) SetMessageDecision(ctx context.Context, slug string, seq int64, isDecision bool, commitSHAOpt *string, reviewStatusOpt *domain.ReviewStatus) (domain.Message, error) {
+	msg, err := s.store.SetMessageDecision(ctx, slug, seq, isDecision, commitSHAOpt, reviewStatusOpt)
+	if err != nil {
+		return domain.Message{}, err
+	}
+	s.emit("message.updated", msg.RoomSlug, msg)
+	return msg, nil
+}
+
+func (s *Service) ExportRoomMarkdown(ctx context.Context, slug string) (string, error) {
+	return s.store.ExportRoomMarkdown(ctx, slug)
+}
+
+// WaitForMessages implements race-free, context-cancellable long-polling wakeup (< 10ms)
+// with coalesced listening presence management and zero goroutine leaks.
+func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessagesInput) (domain.WaitForMessagesResult, error) {
+	slug, err := domain.ValidateSlug(in.Room)
+	if err != nil {
+		return domain.WaitForMessagesResult{}, err
+	}
+	if in.AfterSeq < 0 {
+		return domain.WaitForMessagesResult{}, domain.NewError(domain.ErrInvalidArgument, "after_seq must be >= 0", "")
+	}
+	timeoutSec := domain.ClampWaitTimeout(in.TimeoutSec)
+
+	member, err := s.store.GetMember(ctx, slug, in.MemberID)
+	if err != nil {
+		return domain.WaitForMessagesResult{}, err
+	}
+	if member.Removed {
+		return domain.WaitForMessagesResult{}, domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
+	}
+
+	// Race-free protocol: subscribe BEFORE initial DB query so no message committed in between is missed.
+	subID, waitCh := s.broker.SubscribeRoom(slug)
+	defer s.broker.UnsubscribeRoom(slug, subID)
+
+	msgs, roomState, err := s.store.ReadMessagesForWaiter(ctx, member, in.AfterSeq, in.OnlyMentions)
+	if err != nil {
+		return domain.WaitForMessagesResult{}, err
+	}
+	if len(msgs) > 0 {
+		if in.AfterSeq > member.LastReadSeq {
+			if _, err := s.store.MarkRead(ctx, slug, member.MemberID, in.AfterSeq); err != nil {
+				// Best effort cursor update.
+			}
+		}
+		return domain.WaitForMessagesResult{
+			TimedOut:  false,
+			Messages:  msgs,
+			LatestSeq: roomState.LatestSeq,
+			RoomState: roomState,
+		}, nil
+	}
+
+	// Only enter listening status once we know we actually have to wait.
+	s.enterWait(member.MemberID)
+	if updated, statusChanged, activeChanged, err := s.store.EnterWait(ctx, slug, member.MemberID, in.AfterSeq); err == nil {
+		member = updated
+		if statusChanged {
+			s.emit("member.updated", slug, updated)
+		}
+		if activeChanged {
+			if r, err := s.store.GetRoom(ctx, slug); err == nil {
+				s.emit("room.updated", slug, r)
+			}
+		}
+	}
+
+	defer func() {
+		if s.leaveWait(member.MemberID) == 0 {
+			setIdle := func() {
+				if s.isWaiting(member.MemberID) {
+					return
+				}
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if updated, changed, err := s.store.SetMemberStatus(cleanCtx, slug, member.MemberID, domain.StatusIdle, domain.StatusListening); err == nil && changed {
+					s.emit("member.updated", slug, updated)
+					if r, err := s.store.GetRoom(cleanCtx, slug); err == nil {
+						s.emit("room.updated", slug, r)
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				setIdle()
+			} else {
+				// Debounce idle transition so fast timeout/poll loops don't flap listening -> idle -> listening.
+				time.AfterFunc(250*time.Millisecond, setIdle)
+			}
+		}
+	}()
+
+	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return domain.WaitForMessagesResult{}, ctx.Err()
+
+		case <-timer.C:
+			room, err := s.store.GetRoom(ctx, slug)
+			if err != nil {
+				return domain.WaitForMessagesResult{}, err
+			}
+			return domain.WaitForMessagesResult{
+				TimedOut:  true,
+				Messages:  []domain.Message{},
+				LatestSeq: room.LatestSeq,
+				RoomState: room.State(),
+			}, nil
+
+		case sig := <-waitCh:
+			if sig.IsControl {
+				if sig.TargetMemberID != "" && sig.TargetMemberID != member.MemberID {
+					continue
+				}
+				freshMember, mErr := s.store.GetMember(ctx, slug, member.MemberID)
+				if mErr == nil {
+					member = freshMember
+				}
+				msgs, roomState, err := s.store.ReadMessagesForWaiter(ctx, member, in.AfterSeq, in.OnlyMentions)
+				if err != nil {
+					return domain.WaitForMessagesResult{}, err
+				}
+				return domain.WaitForMessagesResult{
+					TimedOut:  false,
+					Messages:  msgs,
+					RoomEvent: sig.Event,
+					LatestSeq: roomState.LatestSeq,
+					RoomState: roomState,
+				}, nil
+			}
+
+			if in.OnlyMentions {
+				// Re-fetch member so live renames apply to @mention matching.
+				if freshMember, mErr := s.store.GetMember(ctx, slug, member.MemberID); mErr == nil {
+					member = freshMember
+				}
+			}
+			msgs, roomState, err := s.store.ReadMessagesForWaiter(ctx, member, in.AfterSeq, in.OnlyMentions)
+			if err != nil {
+				return domain.WaitForMessagesResult{}, err
+			}
+			if len(msgs) > 0 {
+				return domain.WaitForMessagesResult{
+					TimedOut:  false,
+					Messages:  msgs,
+					LatestSeq: roomState.LatestSeq,
+					RoomState: roomState,
+				}, nil
+			}
+		}
+	}
+}

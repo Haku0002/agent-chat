@@ -1,0 +1,339 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/agent-chat/agent-chat/internal/domain"
+)
+
+// Store owns the SQLite WAL database using a dedicated single-connection writer
+// and a concurrent read-only reader pool.
+type Store struct {
+	path    string
+	writer  *sql.DB
+	reader  *sql.DB
+	writeMu sync.Mutex
+	shared  bool
+}
+
+const schemaDDL = `
+CREATE TABLE IF NOT EXISTS rooms (
+    slug                TEXT PRIMARY KEY,
+    title               TEXT NOT NULL,
+    topic               TEXT NOT NULL DEFAULT '',
+    paused              INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    archived            INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    max_auto_turns      INTEGER NOT NULL DEFAULT 12 CHECK (max_auto_turns >= 0),
+    auto_turns_used     INTEGER NOT NULL DEFAULT 0 CHECK (auto_turns_used >= 0),
+    latest_seq          INTEGER NOT NULL DEFAULT 0 CHECK (latest_seq >= 0),
+    human_last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (human_last_read_seq >= 0),
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS members (
+    member_id        TEXT PRIMARY KEY,
+    room_slug        TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    agent_id         TEXT NOT NULL,
+    display_name     TEXT NOT NULL,
+    is_human         INTEGER NOT NULL DEFAULT 0 CHECK (is_human IN (0, 1)),
+    role             TEXT NOT NULL DEFAULT '',
+    client_type      TEXT NOT NULL DEFAULT 'unknown',
+    conversation_ref TEXT NOT NULL DEFAULT '',
+    workspace        TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'online'
+                     CHECK (status IN ('online', 'listening', 'thinking', 'idle', 'offline')),
+    muted            INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+    removed          INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
+    last_read_seq    INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
+    mcp_session_id   TEXT NOT NULL DEFAULT '',
+    joined_at        TEXT NOT NULL,
+    last_seen_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_members_room_active
+    ON members(room_slug, removed);
+CREATE INDEX IF NOT EXISTS idx_members_rebind
+    ON members(room_slug, agent_id, conversation_ref);
+CREATE INDEX IF NOT EXISTS idx_members_session
+    ON members(mcp_session_id) WHERE mcp_session_id != '';
+
+CREATE TABLE IF NOT EXISTS messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_slug       TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL CHECK (seq > 0),
+    member_id       TEXT NOT NULL REFERENCES members(member_id),
+    author_name     TEXT NOT NULL,
+    author_is_human INTEGER NOT NULL DEFAULT 0 CHECK (author_is_human IN (0, 1)),
+    kind            TEXT NOT NULL DEFAULT 'chat'
+                    CHECK (kind IN ('chat', 'proposal', 'decision', 'pass', 'system')),
+    content         TEXT NOT NULL,
+    reply_to_seq    INTEGER NULL,
+    mentions_json   TEXT NOT NULL DEFAULT '[]',
+    is_decision     INTEGER NOT NULL DEFAULT 0 CHECK (is_decision IN (0, 1)),
+    commit_sha      TEXT NOT NULL DEFAULT '',
+    review_status   TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    UNIQUE(room_slug, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_room_seq
+    ON messages(room_slug, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_room_decision
+    ON messages(room_slug, is_decision) WHERE is_decision = 1;
+`
+
+func migrateColumns(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(messages)`)
+	if err != nil {
+		return fmt.Errorf("inspect messages columns: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+
+	if !existing["commit_sha"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add commit_sha column: %w", err)
+		}
+	}
+	if !existing["review_status"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN review_status TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add review_status column: %w", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_commit ON messages(commit_sha) WHERE commit_sha != ''`); err != nil {
+		return fmt.Errorf("create commit index: %w", err)
+	}
+
+	roomRows, err := db.QueryContext(ctx, `PRAGMA table_info(rooms)`)
+	if err != nil {
+		return fmt.Errorf("inspect rooms columns: %w", err)
+	}
+	roomCols := make(map[string]bool)
+	for roomRows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := roomRows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			roomRows.Close()
+			return err
+		}
+		roomCols[name] = true
+	}
+	roomRows.Close()
+	if !roomCols["archived"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE rooms ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))`); err != nil {
+			return fmt.Errorf("add archived column: %w", err)
+		}
+	}
+	return nil
+}
+
+func buildSQLiteDSN(dbPath string, readOnly bool) string {
+	if dbPath == ":memory:" {
+		return ":memory:?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
+	}
+	slashed := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := &url.URL{
+		Scheme: "file",
+		Path:   slashed,
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "cache_size(-16000)")
+	if readOnly {
+		q.Add("_pragma", "query_only(ON)")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// Open initializes the SQLite WAL database, runs schema migrations, resets stale
+// live presence from any prior process run, and ensures the default #general room exists.
+func Open(ctx context.Context, dbPath string) (*Store, error) {
+	if dbPath == "" {
+		return nil, domain.NewError(domain.ErrInvalidArgument, "database path must not be empty", "")
+	}
+	isMem := dbPath == ":memory:"
+	if !isMem {
+		abs, err := filepath.Abs(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		dbPath = abs
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+
+	writer, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, false))
+	if err != nil {
+		return nil, fmt.Errorf("open writer db: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+
+	if err := writer.PingContext(ctx); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping writer db: %w", err)
+	}
+
+	if !isMem {
+		var mode string
+		if err := writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL;").Scan(&mode); err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("enable WAL mode: %w", err)
+		}
+	}
+
+	if _, err := writer.ExecContext(ctx, schemaDDL); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := migrateColumns(ctx, writer); err != nil {
+		_ = writer.Close()
+		return nil, err
+	}
+
+	var reader *sql.DB
+	if isMem {
+		reader = writer
+	} else {
+		reader, err = sql.Open("sqlite", buildSQLiteDSN(dbPath, true))
+		if err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("open reader db: %w", err)
+		}
+		reader.SetMaxOpenConns(4)
+		reader.SetMaxIdleConns(4)
+		if err := reader.PingContext(ctx); err != nil {
+			_ = reader.Close()
+			_ = writer.Close()
+			return nil, fmt.Errorf("ping reader db: %w", err)
+		}
+	}
+
+	s := &Store{
+		path:   dbPath,
+		writer: writer,
+		reader: reader,
+		shared: isMem,
+	}
+
+	if err := s.bootstrap(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) bootstrap(ctx context.Context) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	now := formatTime(time.Now().UTC())
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("bootstrap tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Reset ephemeral live statuses of AI members from previous runs while preserving bindings.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE members
+		SET status = 'offline', mcp_session_id = ''
+		WHERE is_human = 0 AND removed = 0 AND status != 'offline'
+	`); err != nil {
+		return fmt.Errorf("reset ephemeral presence: %w", err)
+	}
+
+	// Ensure default #general room exists on fresh databases.
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM rooms`).Scan(&count); err != nil {
+		return fmt.Errorf("count rooms: %w", err)
+	}
+	if count == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO rooms (slug, title, topic, paused, max_auto_turns, auto_turns_used, latest_seq, human_last_read_seq, created_at, updated_at)
+			VALUES (?, ?, ?, 0, ?, 0, 0, 0, ?, ?)
+		`, domain.DefaultRoomSlug, "General", "Default multi-agent discussion room. Introduce your role, workspace, and wait for messages.", domain.DefaultMaxAutoTurns, now, now); err != nil {
+			return fmt.Errorf("seed default room: %w", err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) Path() string {
+	return s.path
+}
+
+func (s *Store) Close() error {
+	var firstErr error
+	if !s.shared && s.reader != nil {
+		if err := s.reader.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.writer != nil {
+		if err := s.writer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

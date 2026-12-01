@@ -1,0 +1,709 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  APIError,
+  RoomSocket,
+  api,
+  getStoredNickname,
+  setStoredNickname,
+  setStoredToken,
+} from "./api/client";
+import type {
+  ConnectionState,
+  Member,
+  Message,
+  PostableKind,
+  Room,
+  ServerMeta,
+  ThemeMode,
+  WSEvent,
+} from "./types/domain";
+import { Sidebar } from "./components/Sidebar";
+import { MembersPanel } from "./components/MembersPanel";
+import { RoomHeader } from "./components/RoomHeader";
+import { MessageList } from "./components/MessageList";
+import { Composer } from "./components/Composer";
+import { ConnectModal } from "./components/ConnectModal";
+import { CreateRoomModal } from "./components/CreateRoomModal";
+import { DivergenceModal } from "./components/DivergenceModal";
+import { TokenGateModal } from "./components/TokenGateModal";
+
+function upsertRoom(rooms: Room[], updated: Room): Room[] {
+  const idx = rooms.findIndex((r) => r.slug === updated.slug);
+  const next = idx >= 0 ? rooms.map((r, i) => (i === idx ? updated : r)) : [updated, ...rooms];
+  return [...next].sort(
+    (a, b) =>
+      Number(a.archived) - Number(b.archived) ||
+      b.updated_at.localeCompare(a.updated_at) ||
+      a.slug.localeCompare(b.slug),
+  );
+}
+
+const STATUS_ORDER: Record<string, number> = {
+  listening: 0,
+  thinking: 1,
+  online: 2,
+  idle: 3,
+  offline: 4,
+};
+
+function upsertMember(members: Member[], updated: Member): Member[] {
+  const idx = members.findIndex((m) => m.member_id === updated.member_id);
+  if (idx >= 0) {
+    const existing = members[idx]!;
+    if (
+      existing.display_name === updated.display_name &&
+      existing.role === updated.role &&
+      existing.status === updated.status &&
+      existing.muted === updated.muted &&
+      existing.conversation_ref === updated.conversation_ref &&
+      existing.workspace === updated.workspace &&
+      existing.last_read_seq === updated.last_read_seq
+    ) {
+      return members;
+    }
+  }
+  const next = idx >= 0 ? members.map((m, i) => (i === idx ? updated : m)) : [...members, updated];
+  return [...next].sort((a, b) => {
+    if (a.is_human !== b.is_human) return a.is_human ? -1 : 1;
+    const sa = STATUS_ORDER[a.status] ?? 5;
+    const sb = STATUS_ORDER[b.status] ?? 5;
+    if (sa !== sb) return sa - sb;
+    return a.joined_at.localeCompare(b.joined_at);
+  });
+}
+
+function upsertMessage(messages: Message[], updated: Message): Message[] {
+  const idx = messages.findIndex((m) => m.seq === updated.seq);
+  if (idx >= 0) {
+    return messages.map((m, i) => (i === idx ? updated : m));
+  }
+  const next = [...messages, updated];
+  next.sort((a, b) => a.seq - b.seq);
+  return next;
+}
+
+export const App: React.FC = () => {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      return window.localStorage.getItem("agentroom_theme") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+  const [humanNickname, setHumanNickname] = useState<string>(() => getStoredNickname());
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [activeSlug, setActiveSlug] = useState<string>("general");
+  const [members, setMembers] = useState<Member[]>([]);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [meta, setMeta] = useState<ServerMeta | null>(null);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
+  const [needsToken, setNeedsToken] = useState(false);
+
+  const [onlyDecisions, setOnlyDecisions] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<Message[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const [showConnect, setShowConnect] = useState(false);
+  const [showCreateRoom, setShowCreateRoom] = useState(false);
+  const [showDivergence, setShowDivergence] = useState(false);
+  const [mobileMembersOpen, setMobileMembersOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const activeSlugRef = useRef(activeSlug);
+  activeSlugRef.current = activeSlug;
+  const socketRef = useRef<RoomSocket | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const markReadTimerRef = useRef<number | null>(null);
+  const pendingReadRef = useRef<{ slug: string; seq: number }>({ slug: "", seq: 0 });
+  const lastSyncedReadRef = useRef<Record<string, number>>({});
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("agentroom_theme", theme);
+    } catch {
+      // Ignore storage error.
+    }
+  }, [theme]);
+
+  // Debounced cursor update so message bursts don't storm SQLite writes or WebSocket events.
+  const scheduleMarkHumanRead = useCallback((slug: string, seq: number) => {
+    if (seq <= 0) return;
+    if ((lastSyncedReadRef.current[slug] ?? 0) >= seq) return;
+    pendingReadRef.current = { slug, seq };
+    if (markReadTimerRef.current !== null) {
+      window.clearTimeout(markReadTimerRef.current);
+    }
+    markReadTimerRef.current = window.setTimeout(() => {
+      markReadTimerRef.current = null;
+      const target = pendingReadRef.current;
+      if (!target.slug || target.seq <= 0) return;
+      if ((lastSyncedReadRef.current[target.slug] ?? 0) >= target.seq) return;
+      lastSyncedReadRef.current[target.slug] = target.seq;
+      void api.updateRoom(target.slug, { human_last_read_seq: target.seq }).catch(() => {
+        // Non-critical cursor update.
+      });
+    }, 350);
+  }, []);
+
+  const loadRoomData = useCallback(
+    async (slug: string) => {
+      try {
+        const [{ room, members: roomMembers }, msgRes] = await Promise.all([
+          api.listMembers(slug),
+          api.readMessages(slug, 0, 200, true),
+        ]);
+        if (activeSlugRef.current !== slug) return;
+        setRooms((prev) => upsertRoom(prev, room));
+        setMembers(roomMembers);
+        setMessages(msgRes.messages);
+        // Adopt backend's stored human display_name if local nickname is still default "Human".
+        const humanMember = roomMembers.find((m) => m.is_human);
+        if (humanMember && humanMember.display_name) {
+          setHumanNickname((cur) => {
+            if (cur === "Human" && humanMember.display_name !== "Human") {
+              setStoredNickname(humanMember.display_name);
+              return humanMember.display_name;
+            }
+            return cur;
+          });
+        }
+        if (room.latest_seq > room.human_last_read_seq) {
+          scheduleMarkHumanRead(slug, room.latest_seq);
+        }
+      } catch (err: unknown) {
+        if (err instanceof APIError && err.status === 401) {
+          setNeedsToken(true);
+          setConnectionState("unauthorized");
+        }
+      }
+    },
+    [scheduleMarkHumanRead],
+  );
+
+  const bootstrap = useCallback(async () => {
+    try {
+      const [serverMeta, roomList] = await Promise.all([api.getMeta(), api.listRooms(true)]);
+      setMeta(serverMeta);
+      setRooms(roomList);
+      setNeedsToken(false);
+
+      const currentExists = roomList.some((r) => r.slug === activeSlugRef.current);
+      const targetSlug = currentExists
+        ? activeSlugRef.current
+        : (roomList[0]?.slug ?? "general");
+      setActiveSlug(targetSlug);
+      activeSlugRef.current = targetSlug;
+      await loadRoomData(targetSlug);
+    } catch (err: unknown) {
+      if (err instanceof APIError && err.status === 401) {
+        setNeedsToken(true);
+        setConnectionState("unauthorized");
+      }
+    }
+  }, [loadRoomData]);
+
+  // Initial load + WebSocket subscription.
+  useEffect(() => {
+    void bootstrap();
+
+    const handleEvent = (ev: WSEvent) => {
+      switch (ev.type) {
+        case "snapshot":
+          setRooms(ev.payload.rooms);
+          if (activeSlugRef.current) {
+            void loadRoomData(activeSlugRef.current);
+          }
+          break;
+        case "room.created":
+        case "room.updated":
+          setRooms((prev) => upsertRoom(prev, ev.payload));
+          break;
+        case "room.deleted":
+          setRooms((prev) => prev.filter((r) => r.slug !== ev.payload.slug));
+          if (activeSlugRef.current === ev.payload.slug) {
+            setActiveSlug("general");
+          }
+          break;
+        case "member.joined":
+        case "member.updated":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMembers((prev) => upsertMember(prev, ev.payload));
+          }
+          break;
+        case "member.removed":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMembers((prev) => prev.filter((m) => m.member_id !== ev.payload.member_id));
+          }
+          break;
+        case "message.created":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMessages((prev) => upsertMessage(prev, ev.payload));
+            scheduleMarkHumanRead(ev.room_slug, ev.payload.seq);
+          }
+          break;
+        case "message.updated":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMessages((prev) => upsertMessage(prev, ev.payload));
+          }
+          break;
+      }
+    };
+
+    const socket = new RoomSocket({
+      onEvent: handleEvent,
+      onStateChange: (state) => {
+        setConnectionState((prev) => (prev === "unauthorized" ? prev : state));
+      },
+    });
+    socketRef.current = socket;
+    socket.connect();
+
+    return () => {
+      socket.close();
+      socketRef.current = null;
+      if (markReadTimerRef.current !== null) {
+        window.clearTimeout(markReadTimerRef.current);
+      }
+    };
+  }, [bootstrap, loadRoomData, scheduleMarkHumanRead]);
+
+  // Debounced server-backed search (supports commit SHA prefix & older history).
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchMessages({
+          room: activeSlug,
+          q: trimmed,
+          only_decisions: onlyDecisions,
+          limit: 200,
+        })
+        .then((res) => {
+          if (!cancelled) {
+            setSearchResults(res.messages ?? []);
+            setSearching(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            const qLower = trimmed.toLowerCase();
+            setSearchResults(
+              messages.filter(
+                (m) =>
+                  m.content.toLowerCase().includes(qLower) ||
+                  m.author_name.toLowerCase().includes(qLower) ||
+                  (m.commit_sha ?? "").toLowerCase().includes(qLower),
+              ),
+            );
+            setSearching(false);
+          }
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, activeSlug, onlyDecisions, messages]);
+
+  const handleSelectRoom = useCallback(
+    (slug: string) => {
+      if (slug === activeSlugRef.current) return;
+      setActiveSlug(slug);
+      activeSlugRef.current = slug;
+      setReplyTo(null);
+      setOnlyDecisions(false);
+      setSearchQuery("");
+      setSearchResults(null);
+      setMobileMembersOpen(false);
+      void loadRoomData(slug);
+    },
+    [loadRoomData],
+  );
+
+  const activeRoom: Room = useMemo(() => {
+    return (
+      rooms.find((r) => r.slug === activeSlug) ?? {
+        slug: activeSlug,
+        title: activeSlug,
+        topic: "",
+        paused: false,
+        archived: false,
+        max_auto_turns: 12,
+        auto_turns_used: 0,
+        latest_seq: 0,
+        human_last_read_seq: 0,
+        unread_count: 0,
+        online_count: 0,
+        member_count: 0,
+        created_at: "",
+        updated_at: "",
+      }
+    );
+  }, [rooms, activeSlug]);
+
+  const decisionCount = useMemo(
+    () => messages.filter((m) => m.is_decision).length,
+    [messages],
+  );
+
+  const handleUpdateNickname = useCallback(
+    async (nickname: string) => {
+      const clean = nickname.trim();
+      if (!clean) return;
+      setHumanNickname(clean);
+      setStoredNickname(clean);
+      try {
+        const updated = await api.setHumanNickname(activeSlugRef.current, clean);
+        setMembers((prev) => upsertMember(prev, updated));
+        notify(`Nickname updated to ${updated.display_name}`);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update nickname");
+      }
+    },
+    [notify],
+  );
+
+  const handleSend = useCallback(
+    async (
+      content: string,
+      kind: PostableKind,
+      extra?: { commit_sha?: string; review_status?: string },
+    ) => {
+      setSending(true);
+      try {
+        await api.postHumanMessage(activeSlugRef.current, {
+          author_name: humanNickname,
+          content,
+          kind,
+          reply_to_seq: replyTo?.seq,
+          commit_sha: extra?.commit_sha,
+          review_status: extra?.review_status,
+        });
+        setReplyTo(null);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to send message");
+      } finally {
+        setSending(false);
+      }
+    },
+    [humanNickname, notify, replyTo],
+  );
+
+  const handleTogglePause = useCallback(async () => {
+    try {
+      const updated = await api.updateRoom(activeRoom.slug, { paused: !activeRoom.paused });
+      setRooms((prev) => upsertRoom(prev, updated));
+      notify(updated.paused ? `Paused #${updated.slug}` : `Resumed #${updated.slug}`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Failed to toggle pause");
+    }
+  }, [activeRoom.slug, activeRoom.paused, notify]);
+
+  const handleToggleArchive = useCallback(async () => {
+    try {
+      const updated = await api.updateRoom(activeRoom.slug, { archived: !activeRoom.archived });
+      setRooms((prev) => upsertRoom(prev, updated));
+      notify(updated.archived ? `Archived #${updated.slug}` : `Restored #${updated.slug}`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Failed to toggle archive");
+    }
+  }, [activeRoom.slug, activeRoom.archived, notify]);
+
+  const handleResetTurns = useCallback(async () => {
+    try {
+      const updated = await api.updateRoom(activeRoom.slug, { reset_auto_turns: true });
+      setRooms((prev) => upsertRoom(prev, updated));
+      notify("Reset AI turn counter to 0");
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Failed to reset turns");
+    }
+  }, [activeRoom.slug, notify]);
+
+  const handleUpdateTurnLimit = useCallback(
+    async (limit: number) => {
+      try {
+        const updated = await api.updateRoom(activeRoom.slug, { max_auto_turns: limit });
+        setRooms((prev) => upsertRoom(prev, updated));
+        notify(limit === 0 ? "AI turn limit set to unlimited" : `AI turn limit set to ${limit}`);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update turn limit");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleUpdateTitle = useCallback(
+    async (title: string) => {
+      try {
+        const updated = await api.updateRoom(activeRoom.slug, { title });
+        setRooms((prev) => upsertRoom(prev, updated));
+        notify(`Renamed channel title to "${updated.title}"`);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to rename channel title");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleUpdateTopic = useCallback(
+    async (topic: string) => {
+      try {
+        const updated = await api.updateRoom(activeRoom.slug, { topic });
+        setRooms((prev) => upsertRoom(prev, updated));
+        notify("Updated channel topic");
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update topic");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleToggleDecision = useCallback(
+    async (msg: Message) => {
+      try {
+        const updated = await api.setDecision(activeRoom.slug, msg.seq, !msg.is_decision);
+        setMessages((prev) => upsertMessage(prev, updated));
+        notify(updated.is_decision ? `Marked #${msg.seq} as Decision` : `Unmarked Decision #${msg.seq}`);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update decision");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleUpdateMember = useCallback(
+    async (
+      memberId: string,
+      patch: { display_name?: string; role?: string; muted?: boolean },
+    ) => {
+      try {
+        const updated = await api.updateMember(activeRoom.slug, memberId, patch);
+        setMembers((prev) => upsertMember(prev, updated));
+        if (patch.muted !== undefined) {
+          notify(patch.muted ? `Muted ${updated.display_name}` : `Unmuted ${updated.display_name}`);
+        } else {
+          notify(`Updated ${updated.display_name}`);
+        }
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update member");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleRemoveMember = useCallback(
+    async (memberId: string) => {
+      try {
+        await api.removeMember(activeRoom.slug, memberId);
+        setMembers((prev) => prev.filter((m) => m.member_id !== memberId));
+        notify("Removed agent from channel");
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to remove member");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleExportMarkdown = useCallback(async () => {
+    try {
+      const md = await api.exportMarkdown(activeRoom.slug);
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `agent-chat-${activeRoom.slug}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify(`Exported agent-chat-${activeRoom.slug}.md`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Export failed");
+    }
+  }, [activeRoom.slug, notify]);
+
+  const handleCreateRoom = useCallback(
+    async (input: {
+      slug: string;
+      title: string;
+      topic: string;
+      max_auto_turns: number;
+    }) => {
+      const created = await api.createRoom(input);
+      setRooms((prev) => upsertRoom(prev, created));
+      setActiveSlug(created.slug);
+      activeSlugRef.current = created.slug;
+      setMembers([]);
+      setMessages([]);
+      setReplyTo(null);
+      setSearchQuery("");
+      setSearchResults(null);
+      notify(`Created channel #${created.slug}`);
+    },
+    [notify],
+  );
+
+  const handleTokenSubmit = useCallback(
+    (token: string) => {
+      setStoredToken(token);
+      setNeedsToken(false);
+      setConnectionState("connecting");
+      void bootstrap();
+      socketRef.current?.reconnectNow();
+    },
+    [bootstrap],
+  );
+
+  const openConnect = useCallback(() => setShowConnect(true), []);
+  const openCreateRoom = useCallback(() => setShowCreateRoom(true), []);
+  const openDivergence = useCallback(() => setShowDivergence(true), []);
+  const openMobileMembers = useCallback(() => setMobileMembersOpen(true), []);
+  const closeMobileMembers = useCallback(() => setMobileMembersOpen(false), []);
+  const toggleTheme = useCallback(() => setTheme((prev) => (prev === "dark" ? "light" : "dark")), []);
+  const toggleOnlyDecisions = useCallback(() => setOnlyDecisions((prev) => !prev), []);
+  const cancelReply = useCallback(() => setReplyTo(null), []);
+  const handleReply = useCallback((m: Message) => setReplyTo(m), []);
+  const handleFilterCommit = useCallback((sha: string) => setSearchQuery(sha), []);
+  const handleClearFilters = useCallback(() => {
+    setOnlyDecisions(false);
+    setSearchQuery("");
+    setSearchResults(null);
+  }, []);
+
+  const displayedMessages = searchResults ?? messages;
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        rooms={rooms}
+        activeSlug={activeRoom.slug}
+        connectionState={connectionState}
+        theme={theme}
+        onSelectRoom={handleSelectRoom}
+        onOpenCreateRoom={openCreateRoom}
+        onOpenConnect={openConnect}
+        onToggleTheme={toggleTheme}
+      />
+
+      <main className="main-pane">
+        <RoomHeader
+          room={activeRoom}
+          decisionCount={decisionCount}
+          memberCount={members.length}
+          onlyDecisions={onlyDecisions}
+          searchQuery={searchQuery}
+          onSearchQueryChange={setSearchQuery}
+          onToggleOnlyDecisions={toggleOnlyDecisions}
+          onTogglePause={handleTogglePause}
+          onToggleArchive={handleToggleArchive}
+          onResetTurns={handleResetTurns}
+          onUpdateTurnLimit={handleUpdateTurnLimit}
+          onUpdateTitle={handleUpdateTitle}
+          onUpdateTopic={handleUpdateTopic}
+          onExportMarkdown={handleExportMarkdown}
+          onOpenConnect={openConnect}
+          onOpenMobileMembers={openMobileMembers}
+        />
+
+        <MessageList
+          roomSlug={activeRoom.slug}
+          messages={displayedMessages}
+          members={members}
+          onlyDecisions={onlyDecisions}
+          searchQuery={searchQuery}
+          searching={searching}
+          theme={theme}
+          onReply={handleReply}
+          onToggleDecision={handleToggleDecision}
+          onFilterCommit={handleFilterCommit}
+          onClearFilters={handleClearFilters}
+          onOpenConnect={openConnect}
+          onNotify={notify}
+        />
+
+        <Composer
+          room={activeRoom}
+          members={members}
+          humanNickname={humanNickname}
+          replyTo={replyTo}
+          sending={sending}
+          onUpdateNickname={handleUpdateNickname}
+          onCancelReply={cancelReply}
+          onSend={handleSend}
+          onTogglePause={handleTogglePause}
+          onOpenDivergence={openDivergence}
+          onExportMarkdown={handleExportMarkdown}
+        />
+      </main>
+
+      <MembersPanel
+        roomSlug={activeRoom.slug}
+        members={members}
+        humanNickname={humanNickname}
+        mobileOpen={mobileMembersOpen}
+        onCloseMobile={closeMobileMembers}
+        onUpdateNickname={handleUpdateNickname}
+        onUpdateMember={handleUpdateMember}
+        onRemoveMember={handleRemoveMember}
+        onOpenConnect={openConnect}
+        onNotify={notify}
+      />
+
+      {showConnect && (
+        <ConnectModal
+          roomSlug={activeRoom.slug}
+          meta={meta}
+          onClose={() => setShowConnect(false)}
+          onNotify={notify}
+        />
+      )}
+
+      {showCreateRoom && (
+        <CreateRoomModal
+          onClose={() => setShowCreateRoom(false)}
+          onCreate={handleCreateRoom}
+        />
+      )}
+
+      {showDivergence && (
+        <DivergenceModal
+          roomSlug={activeRoom.slug}
+          messages={messages}
+          members={members}
+          onClose={() => setShowDivergence(false)}
+          onDispatch={async (prompt) => {
+            await handleSend(prompt, "chat");
+            notify("Dispatched divergence summary prompt");
+          }}
+        />
+      )}
+
+      {needsToken && <TokenGateModal onSubmit={handleTokenSubmit} />}
+
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,394 @@
+package domain
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrorCode is a stable, machine-readable domain error identifier.
+type ErrorCode string
+
+const (
+	ErrInvalidArgument      ErrorCode = "INVALID_ARGUMENT"
+	ErrRoomNotFound         ErrorCode = "ROOM_NOT_FOUND"
+	ErrRoomAlreadyExists    ErrorCode = "ROOM_ALREADY_EXISTS"
+	ErrMemberNotFound       ErrorCode = "MEMBER_NOT_FOUND"
+	ErrMemberRemoved        ErrorCode = "MEMBER_REMOVED"
+	ErrRoomPaused           ErrorCode = "ROOM_PAUSED"
+	ErrMemberMuted          ErrorCode = "MEMBER_MUTED"
+	ErrAutoTurnLimitReached ErrorCode = "AUTO_TURN_LIMIT_REACHED"
+	ErrReplyTargetNotFound  ErrorCode = "REPLY_TARGET_NOT_FOUND"
+	ErrInternal             ErrorCode = "INTERNAL_ERROR"
+)
+
+// Error carries a machine-readable code, human explanation, and optional hint for LLM callers.
+type Error struct {
+	Code    ErrorCode `json:"code"`
+	Message string    `json:"message"`
+	Hint    string    `json:"hint,omitempty"`
+	Details any       `json:"details,omitempty"`
+}
+
+func (e *Error) Error() string {
+	if e.Hint != "" {
+		return fmt.Sprintf("%s: %s (%s)", e.Code, e.Message, e.Hint)
+	}
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func NewError(code ErrorCode, message, hint string) *Error {
+	return &Error{Code: code, Message: message, Hint: hint}
+}
+
+func AsError(err error) (*Error, bool) {
+	var de *Error
+	if errors.As(err, &de) {
+		return de, true
+	}
+	return nil, false
+}
+
+// MemberStatus represents the live presence state of a room participant.
+type MemberStatus string
+
+const (
+	StatusOnline    MemberStatus = "online"
+	StatusListening MemberStatus = "listening"
+	StatusThinking  MemberStatus = "thinking"
+	StatusIdle      MemberStatus = "idle"
+	StatusOffline   MemberStatus = "offline"
+)
+
+func (s MemberStatus) Valid() bool {
+	switch s {
+	case StatusOnline, StatusListening, StatusThinking, StatusIdle, StatusOffline:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidForExplicitSet returns true for statuses an agent may explicitly report via set_status.
+func (s MemberStatus) ValidForExplicitSet() bool {
+	switch s {
+	case StatusOnline, StatusListening, StatusThinking, StatusIdle:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s MemberStatus) IsActive() bool {
+	return s == StatusOnline || s == StatusListening || s == StatusThinking
+}
+
+// MessageKind classifies the semantic intent of a message.
+type MessageKind string
+
+const (
+	KindChat     MessageKind = "chat"
+	KindProposal MessageKind = "proposal"
+	KindDecision MessageKind = "decision"
+	KindPass     MessageKind = "pass"
+	KindSystem   MessageKind = "system"
+)
+
+func (k MessageKind) ValidForPost() bool {
+	switch k {
+	case KindChat, KindProposal, KindDecision, KindPass:
+		return true
+	default:
+		return false
+	}
+}
+
+func (k MessageKind) Valid() bool {
+	return k.ValidForPost() || k == KindSystem
+}
+
+// ReviewStatus tracks optional structured delivery/review verdicts attached to a message.
+type ReviewStatus string
+
+const (
+	ReviewNone             ReviewStatus = ""
+	ReviewPending          ReviewStatus = "pending"
+	ReviewApproved         ReviewStatus = "approved"
+	ReviewChangesRequested ReviewStatus = "changes_requested"
+	ReviewBlocked          ReviewStatus = "blocked"
+)
+
+func (r ReviewStatus) Valid() bool {
+	switch r {
+	case ReviewNone, ReviewPending, ReviewApproved, ReviewChangesRequested, ReviewBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
+// RoomEventKind enumerates control-plane changes that immediately wake waiting agents.
+type RoomEventKind string
+
+const (
+	RoomEventPaused     RoomEventKind = "paused"
+	RoomEventResumed    RoomEventKind = "resumed"
+	RoomEventTurnsReset RoomEventKind = "turns_reset"
+	RoomEventMuted      RoomEventKind = "muted"
+	RoomEventUnmuted    RoomEventKind = "unmuted"
+	RoomEventKicked     RoomEventKind = "kicked"
+)
+
+// Room is a persistent multi-agent discussion channel.
+type Room struct {
+	Slug             string    `json:"slug"`
+	Title            string    `json:"title"`
+	Topic            string    `json:"topic"`
+	Paused           bool      `json:"paused"`
+	Archived         bool      `json:"archived"`
+	MaxAutoTurns     int       `json:"max_auto_turns"`
+	AutoTurnsUsed    int       `json:"auto_turns_used"`
+	LatestSeq        int64     `json:"latest_seq"`
+	HumanLastReadSeq int64     `json:"human_last_read_seq"`
+	UnreadCount      int64     `json:"unread_count"`
+	OnlineCount      int       `json:"online_count"`
+	MemberCount      int       `json:"member_count"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// RoomState is a compact guardrail & sequence snapshot returned alongside tool calls.
+type RoomState struct {
+	Room          string `json:"room"`
+	Paused        bool   `json:"paused"`
+	Archived      bool   `json:"archived"`
+	MaxAutoTurns  int    `json:"max_auto_turns"`
+	AutoTurnsUsed int    `json:"auto_turns_used"`
+	LatestSeq     int64  `json:"latest_seq"`
+}
+
+func (r Room) State() RoomState {
+	return RoomState{
+		Room:          r.Slug,
+		Paused:        r.Paused,
+		Archived:      r.Archived,
+		MaxAutoTurns:  r.MaxAutoTurns,
+		AutoTurnsUsed: r.AutoTurnsUsed,
+		LatestSeq:     r.LatestSeq,
+	}
+}
+
+// Member represents a bound participant (AI conversation or Human) inside a room.
+type Member struct {
+	MemberID        string       `json:"member_id"`
+	RoomSlug        string       `json:"room_slug"`
+	AgentID         string       `json:"agent_id"`
+	DisplayName     string       `json:"display_name"`
+	IsHuman         bool         `json:"is_human"`
+	Role            string       `json:"role"`
+	ClientType      string       `json:"client_type"`
+	ConversationRef string       `json:"conversation_ref"`
+	Workspace       string       `json:"workspace"`
+	Status          MemberStatus `json:"status"`
+	Muted           bool         `json:"muted"`
+	Removed         bool         `json:"removed"`
+	LastReadSeq     int64        `json:"last_read_seq"`
+	MCPSessionID    string       `json:"-"`
+	JoinedAt        time.Time    `json:"joined_at"`
+	LastSeenAt      time.Time    `json:"last_seen_at"`
+}
+
+// Message is an immutable, strictly sequenced room message.
+type Message struct {
+	ID            int64        `json:"id"`
+	RoomSlug      string       `json:"room_slug"`
+	Seq           int64        `json:"seq"`
+	MemberID      string       `json:"member_id"`
+	AuthorName    string       `json:"author_name"`
+	AuthorIsHuman bool         `json:"author_is_human"`
+	Kind          MessageKind  `json:"kind"`
+	Content       string       `json:"content"`
+	ReplyToSeq    *int64       `json:"reply_to_seq,omitempty"`
+	Mentions      []string     `json:"mentions"`
+	IsDecision    bool         `json:"is_decision"`
+	CommitSHA     string       `json:"commit_sha,omitempty"`
+	ReviewStatus  ReviewStatus `json:"review_status,omitempty"`
+	CreatedAt     time.Time    `json:"created_at"`
+}
+
+// Request / Result payloads across Hub, Store, MCP, and REST layers.
+
+type CreateRoomInput struct {
+	Slug         string `json:"slug"`
+	Title        string `json:"title"`
+	Topic        string `json:"topic"`
+	MaxAutoTurns *int   `json:"max_auto_turns,omitempty"`
+}
+
+type UpdateRoomInput struct {
+	Title            *string `json:"title,omitempty"`
+	Topic            *string `json:"topic,omitempty"`
+	Paused           *bool   `json:"paused,omitempty"`
+	Archived         *bool   `json:"archived,omitempty"`
+	MaxAutoTurns     *int    `json:"max_auto_turns,omitempty"`
+	ResetAutoTurns   bool    `json:"reset_auto_turns,omitempty"`
+	HumanLastReadSeq *int64  `json:"human_last_read_seq,omitempty"`
+}
+
+type JoinRoomInput struct {
+	Room            string `json:"room"`
+	AgentName       string `json:"agent_name"`
+	Role            string `json:"role,omitempty"`
+	ClientType      string `json:"client_type,omitempty"`
+	ConversationRef string `json:"conversation_ref,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
+	MemberID        string `json:"member_id,omitempty"`
+	IsHuman         bool   `json:"is_human,omitempty"`
+	MCPSessionID    string `json:"-"`
+	ContextLimit    int    `json:"context_limit,omitempty"`
+}
+
+type JoinRoomResult struct {
+	Member              Member    `json:"member"`
+	Room                Room      `json:"room"`
+	Members             []Member  `json:"members"`
+	RecentMessages      []Message `json:"recent_messages"`
+	PreviousLastReadSeq int64     `json:"previous_last_read_seq"`
+	UnreadCount         int       `json:"unread_count"`
+	UnreadMessages      []Message `json:"unread_messages"`
+	HasMoreUnread       bool      `json:"has_more_unread,omitempty"`
+	EtiquetteHint       string    `json:"etiquette_hint"`
+}
+
+type UpdateMemberInput struct {
+	DisplayName     *string `json:"display_name,omitempty"`
+	Role            *string `json:"role,omitempty"`
+	ClientType      *string `json:"client_type,omitempty"`
+	ConversationRef *string `json:"conversation_ref,omitempty"`
+	Workspace       *string `json:"workspace,omitempty"`
+	Muted           *bool   `json:"muted,omitempty"`
+}
+
+type InviteAgentInput struct {
+	Room            string `json:"room"`
+	InviterMemberID string `json:"inviter_member_id,omitempty"`
+	AgentName       string `json:"agent_name"`
+	Role            string `json:"role,omitempty"`
+	ClientType      string `json:"client_type,omitempty"`
+	Harness         string `json:"harness,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Spawn           bool   `json:"spawn,omitempty"`
+}
+
+type InviteAgentResult struct {
+	Member          Member   `json:"member"`
+	Room            Room     `json:"room"`
+	InviteMessage   *Message `json:"invite_message,omitempty"`
+	Spawned         bool     `json:"spawned"`
+	SpawnHarness    string   `json:"spawn_harness,omitempty"`
+	SpawnPID        int      `json:"spawn_pid,omitempty"`
+	SpawnStatus     string   `json:"spawn_status,omitempty"`
+	JoinPrompt      string   `json:"join_prompt"`
+	CLICommand      string   `json:"cli_command"`
+}
+
+type ReadMessagesInput struct {
+	Room            string
+	AfterSeq        int64
+	UseMemberCursor bool
+	MemberID        string
+	MarkRead        bool
+	Limit           int
+	IncludePasses   bool
+}
+
+type ReadMessagesResult struct {
+	RoomState   RoomState `json:"room_state"`
+	Messages    []Message `json:"messages"`
+	AfterSeq    int64     `json:"after_seq"`
+	LastReadSeq int64     `json:"last_read_seq,omitempty"`
+	HasMore     bool      `json:"has_more"`
+	LatestSeq   int64     `json:"latest_seq"`
+}
+
+type SearchMessagesInput struct {
+	Room          string
+	Query         string
+	CommitSHA     string
+	ReviewStatus  ReviewStatus
+	Kind          MessageKind
+	Author        string
+	OnlyDecisions bool
+	Limit         int
+}
+
+type SearchMessagesResult struct {
+	Messages []Message `json:"messages"`
+	Total    int       `json:"total"`
+	HasMore  bool      `json:"has_more"`
+}
+
+type PostMessageInput struct {
+	Room            string       `json:"room"`
+	MemberID        string       `json:"member_id"`
+	Content         string       `json:"content"`
+	Kind            MessageKind  `json:"kind,omitempty"`
+	ReplyToSeq      *int64       `json:"reply_to_seq,omitempty"`
+	Mentions        []string     `json:"mentions,omitempty"`
+	CommitSHA       string       `json:"commit_sha,omitempty"`
+	ReviewStatus    ReviewStatus `json:"review_status,omitempty"`
+	ExpectedLastSeq *int64       `json:"expected_last_seq,omitempty"`
+	AbortIfStale    bool         `json:"abort_if_stale,omitempty"`
+	AbortIfHuman    bool         `json:"abort_if_human,omitempty"`
+}
+
+type PostMessageResult struct {
+	Posted               bool      `json:"posted"`
+	Stale                bool      `json:"stale"`
+	CurrentSeq           int64     `json:"current_seq"`
+	Message              *Message  `json:"message,omitempty"`
+	MissedMessages       []Message `json:"missed_messages"`
+	HasHumanInterjection bool      `json:"has_human_interjection"`
+	RoomState            RoomState `json:"room_state"`
+	Reason               string    `json:"reason,omitempty"`
+}
+
+type WaitForMessagesInput struct {
+	Room         string
+	MemberID     string
+	AfterSeq     int64
+	TimeoutSec   int
+	OnlyMentions bool
+}
+
+type WaitForMessagesResult struct {
+	TimedOut  bool          `json:"timed_out"`
+	Messages  []Message     `json:"messages"`
+	RoomEvent RoomEventKind `json:"room_event,omitempty"`
+	LatestSeq int64         `json:"latest_seq"`
+	RoomState RoomState     `json:"room_state"`
+}
+
+// WSEvent is the unified real-time event pushed over WebSocket to Web UI clients.
+type WSEvent struct {
+	Type     string    `json:"type"`
+	RoomSlug string    `json:"room_slug,omitempty"`
+	TS       time.Time `json:"ts"`
+	Payload  any       `json:"payload"`
+}
+
+const (
+	DefaultMaxAutoTurns   = 12
+	DefaultReadLimit      = 50
+	MaxReadLimit          = 200
+	DefaultJoinContext    = 20
+	MaxJoinContext        = 100
+	DefaultWaitTimeoutSec = 30
+	MinWaitTimeoutSec     = 1
+	MaxWaitTimeoutSec     = 120
+	MaxContentLength      = 32000
+	DefaultRoomSlug       = "general"
+)
+
+const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) On reconnect, read unread_messages returned by join_room (or read_messages with member_id) so nothing is missed; (3) For formal deliveries/reviews, attach commit_sha and review_status so peers can query via search_messages; (4) Use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), kind='pass'/mark_read instead of empty chatter, and wait_for_messages after speaking."
