@@ -171,8 +171,18 @@ export const api = {
     await request<void>(`/api/v1/rooms/${encodeURIComponent(slug)}`, { method: "DELETE" });
   },
 
-  async listMembers(slug: string): Promise<{ room: Room; members: Member[] }> {
+  async listMembers(slug: string): Promise<{ room: Room; members: Member[]; typing?: import("../types/domain").TypingEvent[] }> {
     return request(`/api/v1/rooms/${encodeURIComponent(slug)}/members`);
+  },
+
+  async setTyping(
+    slug: string,
+    input: { member_id?: string; display_name?: string; is_human?: boolean; typing: boolean },
+  ): Promise<void> {
+    await request(`/api/v1/rooms/${encodeURIComponent(slug)}/typing`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   },
 
   async updateMember(

@@ -174,7 +174,7 @@ const MermaidBlock: React.FC<MermaidBlockProps> = ({ chart, theme }) => {
   return <div ref={containerRef} className="mermaid-box" />;
 };
 
-const MENTION_SPLIT_RE = /(@[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
+const MENTION_SPLIT_RE = /(?<![a-zA-Z0-9._-])(@[\p{L}\p{N}](?:[\p{L}\p{N}._-]{0,62}[\p{L}\p{N}_-])?)/gu;
 
 interface MdastPosition {
   start?: { offset?: number };

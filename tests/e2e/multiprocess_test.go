@@ -1484,7 +1484,61 @@ func TestCLIWaitIdleTimeoutWithMemberIDAndOnlyWake(t *testing.T) {
 		t.Fatalf("expected wait --only-wake to skip chatter and return only @TargetBot, got %+v", resWake)
 	}
 
-	// 4. Unreachable Hub must still fail non-zero rather than faking timed_out=true.
+	// 4. Persistent `wait --only-wake --until-wake --timeout 1` must survive idle timeout (>1.2s)
+	// and ignore Markdown code examples (`@TargetBot` / `@all` inside backticks/fences) until a real mention arrives.
+	untilCmd := exec.Command(binPath,
+		"wait",
+		"--hub", hubURL,
+		"--room", "general",
+		"--member-id", joined.Member.MemberID,
+		"--as", "TargetBot",
+		"--after-seq", fmt.Sprintf("%d", resWake.LatestSeq),
+		"--only-wake",
+		"--until-wake",
+		"--timeout", "1",
+	)
+	var untilOut bytes.Buffer
+	untilCmd.Stdout = &untilOut
+	untilCmd.Stderr = &untilOut
+	if err := untilCmd.Start(); err != nil {
+		t.Fatalf("start wait --until-wake: %v", err)
+	}
+	untilDone := make(chan error, 1)
+	go func() { untilDone <- untilCmd.Wait() }()
+
+	waitForMemberStatus(t, binPath, hubURL, "general", "TargetBot", domain.StatusListening)
+	// Let at least one 1s idle poll elapse and also send code-only mentions that must NOT wake TargetBot.
+	time.Sleep(1200 * time.Millisecond)
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--as", "PeerBot", "--content", "Docs only: `@TargetBot` and `@all`\n```\n@TargetBot @all\n```").CombinedOutput(); err != nil {
+		t.Fatalf("send code-only mention failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-untilDone:
+		t.Fatalf("wait --only-wake --until-wake exited prematurely on idle/code-mention (err=%v):\n%s", err, untilOut.String())
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	if out, err := exec.Command(binPath, "send", "--hub", hubURL, "--room", "general", "--as", "PeerBot", "--content", "Real wake @TargetBot now").CombinedOutput(); err != nil {
+		t.Fatalf("send real wake mention failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-untilDone:
+		if err != nil {
+			t.Fatalf("wait --only-wake --until-wake failed: %v\n%s", err, untilOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		stopProcess(untilCmd)
+		t.Fatalf("wait --only-wake --until-wake did not exit on real mention:\n%s", untilOut.String())
+	}
+	var resUntil domain.WaitForMessagesResult
+	if err := json.Unmarshal(untilOut.Bytes(), &resUntil); err != nil {
+		t.Fatalf("unmarshal wait --until-wake JSON: %v\n%s", err, untilOut.String())
+	}
+	if resUntil.TimedOut || len(resUntil.Messages) != 1 || resUntil.Messages[0].Content != "Real wake @TargetBot now" {
+		t.Fatalf("unexpected wait --until-wake result: %+v", resUntil)
+	}
+
+	// 5. Unreachable Hub must still fail non-zero rather than faking timed_out=true.
 	deadAddr := fmt.Sprintf("http://127.0.0.1:%d", freePort(t))
 	outDead, err := exec.Command(binPath,
 		"wait",

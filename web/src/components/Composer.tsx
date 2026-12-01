@@ -22,6 +22,9 @@ interface ComposerProps {
   humanNickname: string;
   replyTo: Message | null;
   sending: boolean;
+  typingNames: string[];
+  workingNames: string[];
+  onTypingChange: (typing: boolean) => void;
   onUpdateNickname: (nickname: string) => Promise<void>;
   onCancelReply: () => void;
   onSend: (
@@ -32,6 +35,25 @@ interface ComposerProps {
   onTogglePause: () => Promise<void>;
   onOpenDivergence: () => void;
   onExportMarkdown: () => Promise<void>;
+}
+
+function formatNameList(names: string[]): React.ReactNode {
+  if (names.length === 0) return null;
+  if (names.length === 1) {
+    return <strong>{names[0]}</strong>;
+  }
+  if (names.length === 2) {
+    return (
+      <>
+        <strong>{names[0]}</strong>、<strong>{names[1]}</strong>
+      </>
+    );
+  }
+  return (
+    <>
+      <strong>{names[0]}</strong>、<strong>{names[1]}</strong> 等 {names.length} 人
+    </>
+  );
 }
 
 interface MentionCandidate {
@@ -47,6 +69,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   humanNickname,
   replyTo,
   sending,
+  typingNames,
+  workingNames,
+  onTypingChange,
   onUpdateNickname,
   onCancelReply,
   onSend,
@@ -65,6 +90,58 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   const [mentionStart, setMentionStart] = useState<number>(-1);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const typingActiveRef = useRef(false);
+  const lastTypingPingRef = useRef(0);
+  const typingStopTimerRef = useRef<number | null>(null);
+
+  const stopTypingSignal = () => {
+    if (typingStopTimerRef.current !== null) {
+      window.clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (typingActiveRef.current) {
+      typingActiveRef.current = false;
+      lastTypingPingRef.current = 0;
+      onTypingChange(false);
+    }
+  };
+
+  const notifyTypingInput = (nextValue: string) => {
+    if (!nextValue.trim()) {
+      stopTypingSignal();
+      return;
+    }
+    const now = Date.now();
+    if (!typingActiveRef.current || now - lastTypingPingRef.current >= 2500) {
+      typingActiveRef.current = true;
+      lastTypingPingRef.current = now;
+      onTypingChange(true);
+    }
+    if (typingStopTimerRef.current !== null) {
+      window.clearTimeout(typingStopTimerRef.current);
+    }
+    typingStopTimerRef.current = window.setTimeout(() => {
+      typingStopTimerRef.current = null;
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        lastTypingPingRef.current = 0;
+        onTypingChange(false);
+      }
+    }, 3500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (typingStopTimerRef.current !== null) {
+        window.clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      if (typingActiveRef.current) {
+        typingActiveRef.current = false;
+        onTypingChange(false);
+      }
+    };
+  }, [room.slug, onTypingChange]);
 
   useEffect(() => {
     setNickDraft(humanNickname);
@@ -109,7 +186,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
 
   const detectMention = (value: string, cursorPos: number) => {
     const before = value.slice(0, cursorPos);
-    const match = /(?:^|\s)@([a-zA-Z0-9._-]*)$/.exec(before);
+    const match = /(?:^|\s)@([\p{L}\p{N}._-]*)$/u.exec(before);
     if (match && match[1] !== undefined) {
       const atIdx = before.lastIndexOf("@");
       setMentionStart(atIdx);
@@ -142,6 +219,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   const submit = async () => {
     const trimmed = text.trim();
     if (!trimmed || sending) return;
+    stopTypingSignal();
     const sha = commitSHA.trim();
     const rev = reviewStatus.trim();
     setText("");
@@ -201,6 +279,25 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
 
   return (
     <div className="composer-dock">
+      <div className="typing-bar" role="status" aria-live="polite">
+        {typingNames.length > 0 && (
+          <span className="typing-group">
+            <span className="typing-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span>{formatNameList(typingNames)} 正在输入…</span>
+          </span>
+        )}
+        {workingNames.length > 0 && (
+          <span className="typing-group">
+            <span className="typing-working-dot" aria-hidden="true" />
+            <span>{formatNameList(workingNames)} 正在执行任务…</span>
+          </span>
+        )}
+      </div>
+
       {mentionQuery !== null && candidates.length > 0 && (
         <div className="mention-popover" role="listbox" aria-label="Mention suggestions">
           {candidates.map((c, idx) => (
@@ -374,6 +471,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
           onChange={(e) => {
             setText(e.target.value);
             detectMention(e.target.value, e.target.selectionStart ?? e.target.value.length);
+            notifyTypingInput(e.target.value);
           }}
           onClick={(e) =>
             detectMention(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)

@@ -414,3 +414,96 @@ func TestWorkingStatusPingSessionKeepaliveAndReadHeartbeat(t *testing.T) {
 		t.Fatalf("expected status=working preserved across post_message, got %+v err=%v", membersAfterPost, err)
 	}
 }
+
+func TestTypingIndicatorBroadcastAndClearOnPost(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// Consume initial snapshot.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+
+	// Human starts typing in #general.
+	typingBody, _ := json.Marshal(map[string]any{
+		"display_name": "Haku-主管不是主人",
+		"is_human":     true,
+		"typing":       true,
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/rooms/general/typing", "application/json", bytes.NewReader(typingBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST typing failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Expect member.typing (typing=true) over WebSocket.
+	var gotStart domain.TypingEvent
+	for i := 0; i < 6; i++ {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read typing start ws: %v", err)
+		}
+		var ev struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		_ = json.Unmarshal(data, &ev)
+		if ev.Type == "member.typing" {
+			_ = json.Unmarshal(ev.Payload, &gotStart)
+			break
+		}
+	}
+	if !gotStart.Typing || gotStart.DisplayName != "Haku-主管不是主人" || gotStart.MemberID != "human_general" {
+		t.Fatalf("unexpected typing start event: %+v", gotStart)
+	}
+	if active := svc.ListTyping("general"); len(active) != 1 || active[0].DisplayName != "Haku-主管不是主人" {
+		t.Fatalf("expected 1 active typer in ListTyping, got %+v", active)
+	}
+
+	// Posting a message as the human immediately clears the typing lease and emits typing=false.
+	msgBody, _ := json.Marshal(map[string]any{
+		"as_human":    true,
+		"author_name": "Haku-主管不是主人",
+		"content":     "Hello everyone!",
+	})
+	resp, err = http.Post(ts.URL+"/api/v1/rooms/general/messages", "application/json", bytes.NewReader(msgBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("post human msg failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	var gotCleared bool
+	for i := 0; i < 8; i++ {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read typing clear ws: %v", err)
+		}
+		var ev struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		_ = json.Unmarshal(data, &ev)
+		if ev.Type == "member.typing" {
+			var te domain.TypingEvent
+			_ = json.Unmarshal(ev.Payload, &te)
+			if !te.Typing && te.MemberID == "human_general" {
+				gotCleared = true
+				break
+			}
+		}
+	}
+	if !gotCleared {
+		t.Fatalf("expected member.typing(typing=false) on message post")
+	}
+	if active := svc.ListTyping("general"); len(active) != 0 {
+		t.Fatalf("expected 0 active typers after post, got %+v", active)
+	}
+}

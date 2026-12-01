@@ -24,6 +24,9 @@ type Service struct {
 	waiterMu     sync.Mutex
 	waiterCounts map[string]int
 
+	typingMu sync.Mutex
+	typing   map[string]map[string]domain.TypingEvent
+
 	sessionMu              sync.RWMutex
 	activeSessionsProvider func() map[string]bool
 
@@ -72,6 +75,7 @@ func NewService(st *store.Store, opts ...Option) *Service {
 		store:        st,
 		broker:       NewEventBroker(),
 		waiterCounts: make(map[string]int),
+		typing:       make(map[string]map[string]domain.TypingEvent),
 		idleAfter:    90 * time.Second,
 		offlineAfter: 5 * time.Minute,
 	}
@@ -105,6 +109,7 @@ func (s *Service) StartPresenceReaper(ctx context.Context, interval time.Duratio
 }
 
 func (s *Service) reapOnce(ctx context.Context) {
+	s.pruneExpiredTyping()
 	active := s.snapshotActiveWaiters()
 	sessions := s.snapshotActiveSessions()
 	changed, err := s.store.ReapStaleMembers(ctx, active, sessions, s.idleAfter, s.offlineAfter)
@@ -231,6 +236,7 @@ func (s *Service) LeaveRoom(ctx context.Context, slug, memberID string) (domain.
 	if err != nil {
 		return domain.Member{}, err
 	}
+	s.ClearTyping(m.RoomSlug, m.MemberID)
 	s.emit("member.updated", m.RoomSlug, m)
 	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
 		s.emit("room.updated", r.Slug, r)
@@ -271,6 +277,7 @@ func (s *Service) RemoveMember(ctx context.Context, slug, memberID string) (doma
 	if err != nil {
 		return domain.Member{}, err
 	}
+	s.ClearTyping(m.RoomSlug, m.MemberID)
 	s.emit("member.removed", m.RoomSlug, m)
 	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
 		s.emit("room.updated", r.Slug, r)
@@ -446,6 +453,7 @@ func (s *Service) PostMessage(ctx context.Context, in domain.PostMessageInput) (
 		return res, nil
 	}
 
+	s.ClearTyping(room.Slug, member.MemberID)
 	s.emit("message.created", room.Slug, res.Message)
 	s.emit("room.updated", room.Slug, room)
 	s.emit("member.updated", room.Slug, member)
@@ -658,5 +666,147 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 				}, nil
 			}
 		}
+	}
+}
+
+const typingIndicatorTTL = 6 * time.Second
+
+// SetTyping updates an ephemeral in-memory typing indicator for a human or AI participant
+// and broadcasts a lightweight member.typing event over WebSocket without writing to SQLite.
+func (s *Service) SetTyping(ctx context.Context, slug, memberID, displayName string, isHuman, typing bool) (domain.TypingEvent, error) {
+	room, err := s.store.GetRoom(ctx, slug)
+	if err != nil {
+		return domain.TypingEvent{}, err
+	}
+	normSlug := room.Slug
+	memberID = strings.TrimSpace(memberID)
+	displayName = strings.TrimSpace(displayName)
+
+	if memberID != "" && displayName == "" {
+		if m, mErr := s.store.GetMember(ctx, normSlug, memberID); mErr == nil {
+			displayName = m.DisplayName
+			isHuman = m.IsHuman
+		}
+	}
+	if memberID == "" && isHuman {
+		memberID = "human_" + normSlug
+		if displayName == "" {
+			if m, mErr := s.store.GetMember(ctx, normSlug, memberID); mErr == nil && m.DisplayName != "" {
+				displayName = m.DisplayName
+			}
+		}
+	}
+	if displayName == "" {
+		if isHuman {
+			displayName = "Human"
+		} else {
+			displayName = "Agent"
+		}
+	}
+	if valid, vErr := domain.ValidateDisplayName(displayName); vErr == nil {
+		displayName = valid
+	}
+	if memberID == "" {
+		memberID = "typing_" + domain.NormalizeAgentID(displayName)
+	}
+
+	ev := domain.TypingEvent{
+		RoomSlug:    normSlug,
+		MemberID:    memberID,
+		DisplayName: displayName,
+		IsHuman:     isHuman,
+		Typing:      typing,
+	}
+
+	s.typingMu.Lock()
+	if typing {
+		ev.ExpiresAt = time.Now().UTC().Add(typingIndicatorTTL)
+		if s.typing[normSlug] == nil {
+			s.typing[normSlug] = make(map[string]domain.TypingEvent)
+		}
+		s.typing[normSlug][memberID] = ev
+	} else if roomTyping := s.typing[normSlug]; roomTyping != nil {
+		delete(roomTyping, memberID)
+		if len(roomTyping) == 0 {
+			delete(s.typing, normSlug)
+		}
+	}
+	s.typingMu.Unlock()
+
+	s.emit("member.typing", normSlug, ev)
+	return ev, nil
+}
+
+// ClearTyping removes any active ephemeral typing lease for memberID and notifies WebSocket clients.
+func (s *Service) ClearTyping(slug, memberID string) {
+	if slug == "" || memberID == "" {
+		return
+	}
+	s.typingMu.Lock()
+	roomTyping := s.typing[slug]
+	if roomTyping == nil {
+		s.typingMu.Unlock()
+		return
+	}
+	prev, ok := roomTyping[memberID]
+	if ok {
+		delete(roomTyping, memberID)
+		if len(roomTyping) == 0 {
+			delete(s.typing, slug)
+		}
+	}
+	s.typingMu.Unlock()
+
+	if ok {
+		prev.Typing = false
+		prev.ExpiresAt = time.Time{}
+		s.emit("member.typing", slug, prev)
+	}
+}
+
+// ListTyping returns non-expired typing indicators currently active in a room.
+func (s *Service) ListTyping(slug string) []domain.TypingEvent {
+	now := time.Now().UTC()
+	s.typingMu.Lock()
+	defer s.typingMu.Unlock()
+	roomTyping := s.typing[slug]
+	if len(roomTyping) == 0 {
+		return []domain.TypingEvent{}
+	}
+	out := make([]domain.TypingEvent, 0, len(roomTyping))
+	for id, ev := range roomTyping {
+		if now.After(ev.ExpiresAt) {
+			delete(roomTyping, id)
+			continue
+		}
+		out = append(out, ev)
+	}
+	if len(roomTyping) == 0 {
+		delete(s.typing, slug)
+	}
+	return out
+}
+
+func (s *Service) pruneExpiredTyping() {
+	now := time.Now().UTC()
+	var expired []domain.TypingEvent
+	s.typingMu.Lock()
+	for slug, roomTyping := range s.typing {
+		for id, ev := range roomTyping {
+			if now.After(ev.ExpiresAt) {
+				delete(roomTyping, id)
+				ev.Typing = false
+				ev.ExpiresAt = time.Time{}
+				expired = append(expired, ev)
+			}
+		}
+		if len(roomTyping) == 0 {
+			delete(s.typing, slug)
+		}
+	}
+	s.typingMu.Unlock()
+
+	for _, ev := range expired {
+		s.emit("member.typing", ev.RoomSlug, ev)
 	}
 }

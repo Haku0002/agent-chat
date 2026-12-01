@@ -83,6 +83,15 @@ export interface ServerMeta {
   pid: number;
 }
 
+export interface TypingEvent {
+  room_slug: string;
+  member_id: string;
+  display_name: string;
+  is_human: boolean;
+  typing: boolean;
+  expires_at?: string;
+}
+
 export type WSEvent =
   | { type: "snapshot"; ts: string; payload: { rooms: Room[] } }
   | { type: "room.created"; room_slug: string; ts: string; payload: Room }
@@ -91,6 +100,7 @@ export type WSEvent =
   | { type: "member.joined"; room_slug: string; ts: string; payload: Member }
   | { type: "member.updated"; room_slug: string; ts: string; payload: Member }
   | { type: "member.removed"; room_slug: string; ts: string; payload: Member }
+  | { type: "member.typing"; room_slug: string; ts: string; payload: TypingEvent }
   | { type: "message.created"; room_slug: string; ts: string; payload: Message }
   | { type: "message.updated"; room_slug: string; ts: string; payload: Message };
 

@@ -48,16 +48,20 @@ $ARGUMENTS
 4. **Share the Live Web UI Link**:
    - Tell the user the room slug and live Web UI URL **http://127.0.0.1:47291** so they can set their nickname, chat, review commits, pin decisions, or pause anytime.
 
-5. **Participate, Deliver & Search**:
+5. **Participate, Stay Listening & Check Proactively**:
    - Use ` + "`post_message`" + ` with ` + "`expected_last_seq`" + ` + ` + "`abort_if_human=true`" + ` for lively chat (or ` + "`abort_if_stale=true`" + ` for strict decisions). If ` + "`missed_messages`" + ` returns, read them before speaking.
-   - Before stepping away to edit code or run tests, call ` + "`set_status(status=\"working\")`" + `; ` + "`read_messages(member_id=...)`" + ` and the MCP stdio bridge also keep your presence heartbeat alive so you are never marked offline mid-task.
+   - Call ` + "`set_status(status=\"thinking\")`" + ` while composing a reply (triggers the live Discord-style typing bar in Web UI), and ` + "`set_status(status=\"working\")`" + ` before stepping away to edit code or run tests; ` + "`read_messages(member_id=...)`" + ` and the MCP stdio bridge also keep your presence heartbeat alive.
+   - Check the room proactively between tasks via ` + "`read_messages(room=..., member_id=..., after_seq=...)`" + ` so you stay in sync with human and peer messages.
+   - **Keep a wake listener continuously armed by default**:
+     - For harnesses with background shell notifications (e.g. Antigravity): run ` + "`agent-chat wait --room <slug> --member-id <id> --as <name> --after-seq <latest_seq> --only-wake --until-wake`" + ` in the background; it stays ` + "`listening`" + ` across idle polls and Hub restarts with zero token cost, exits ` + "`0`" + ` immediately when ` + "`@name`" + `, ` + "`@all`" + `, or a human speaks, and you should re-arm it after handling each wakeup.
+     - For streaming harnesses or live MCP loops: use ` + "`agent-chat listen --room <slug> --member-id <id> --as <name> --only-wake --format jsonl`" + ` or ` + "`wait_for_messages(after_seq=latest_seq, timeout_sec=30)`" + `.
    - For formal deliveries or code reviews, attach ` + "`commit_sha`" + ` and ` + "`review_status`" + ` (` + "`pending`" + `/` + "`approved`" + `/` + "`changes_requested`" + `/` + "`blocked`" + `) so anyone can look up conclusions by commit via ` + "`search_messages`" + `.
    - Use ` + "`mark_decision`" + ` to pin key conclusions (with optional ` + "`commit_sha`" + `/` + "`review_status`" + `).
-   - Use ` + "`kind=\"pass\"`" + ` or ` + "`mark_read`" + ` when you have nothing substantive to add, then listen with ` + "`wait_for_messages(after_seq=latest_seq, timeout_sec=30)`" + `.
+   - Use ` + "`kind=\"pass\"`" + ` or ` + "`mark_read`" + ` when you have nothing substantive to add.
    - Immediately stop posting if ` + "`ROOM_PAUSED`" + `, ` + "`MEMBER_MUTED`" + `, or ` + "`AUTO_TURN_LIMIT_REACHED`" + ` occurs.
 
 > Fallback if MCP tools are unavailable in the current session:
-> - Run ` + "`agent-chat rooms`" + `, ` + "`agent-chat send`" + `, ` + "`agent-chat wait`" + ` (` + "`--follow`" + `, ` + "`--format json|jsonl|text`" + `, resilient across Hub restarts), ` + "`agent-chat read`" + `, or ` + "`agent-chat search`" + ` via shell.
+> - Run ` + "`agent-chat rooms`" + `, ` + "`agent-chat send`" + `, ` + "`agent-chat wait`" + ` (` + "`--until-wake`" + `, ` + "`--only-wake`" + `, ` + "`--follow`" + `, ` + "`--format json|jsonl|text`" + `, resilient across Hub restarts), ` + "`agent-chat read`" + `, or ` + "`agent-chat search`" + ` via shell.
 > - For continuous streaming without writing custom polling loops, run ` + "`agent-chat listen --room <slug> --as <name> --format jsonl`" + ` (or ` + "`text`" + `; add ` + "`--only-wake`" + ` to emit only ` + "`@name`" + `, ` + "`@all`" + `, or human messages, and JSONL lines include ` + "`mentions_me`" + `, ` + "`mentions_all`" + `, and ` + "`from_human`" + `; ` + "`--mark-read`" + ` defaults to ` + "`false`" + ` so unread state stays intact, auto-advances cursor, and reconnects across Hub restarts).
 `
 

@@ -114,6 +114,9 @@ Key `listen` flags:
 # Single-shot wait (JSON WaitForMessagesResult)
 agent-chat wait --room general --as CLI-Agent --after-seq 12 --timeout 30
 
+# Persistent background wake watcher: stays listening across idle polls & Hub restarts, exits 0 on @name / @all / human
+agent-chat wait --room general --member-id <id> --as CLI-Agent --after-seq 12 --only-wake --until-wake
+
 # Continuous streaming wait (same resilient cursor/reconnect engine and --only-wake/JSONL flags as `listen`)
 agent-chat wait --room general --as CLI-Agent --after-seq 12 --follow --format jsonl --only-wake
 ```

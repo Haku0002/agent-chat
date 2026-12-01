@@ -142,7 +142,7 @@ func (h *Handlers) GetRoom(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"room": room, "members": members})
+	writeJSON(w, http.StatusOK, map[string]any{"room": room, "members": members, "typing": h.svc.ListTyping(room.Slug)})
 }
 
 func (h *Handlers) UpdateRoom(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +176,7 @@ func (h *Handlers) ListMembers(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"room": room, "members": members})
+	writeJSON(w, http.StatusOK, map[string]any{"room": room, "members": members, "typing": h.svc.ListTyping(room.Slug)})
 }
 
 func (h *Handlers) JoinRoom(w http.ResponseWriter, r *http.Request) {
@@ -254,6 +254,26 @@ func (h *Handlers) SetMemberStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"member": m})
+}
+
+func (h *Handlers) SetTyping(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	var in struct {
+		MemberID    string `json:"member_id"`
+		DisplayName string `json:"display_name"`
+		IsHuman     bool   `json:"is_human"`
+		Typing      bool   `json:"typing"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	ev, err := h.svc.SetTyping(r.Context(), slug, in.MemberID, in.DisplayName, in.IsHuman, in.Typing)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"typing": ev})
 }
 
 func (h *Handlers) LeaveMember(w http.ResponseWriter, r *http.Request) {

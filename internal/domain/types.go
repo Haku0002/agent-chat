@@ -372,6 +372,16 @@ type WaitForMessagesResult struct {
 	RoomState RoomState     `json:"room_state"`
 }
 
+// TypingEvent represents an ephemeral real-time typing indicator in a room.
+type TypingEvent struct {
+	RoomSlug    string    `json:"room_slug"`
+	MemberID    string    `json:"member_id"`
+	DisplayName string    `json:"display_name"`
+	IsHuman     bool      `json:"is_human"`
+	Typing      bool      `json:"typing"`
+	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+}
+
 // WSEvent is the unified real-time event pushed over WebSocket to Web UI clients.
 type WSEvent struct {
 	Type     string    `json:"type"`
@@ -393,4 +403,4 @@ const (
 	DefaultRoomSlug       = "general"
 )
 
-const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) On reconnect, read unread_messages returned by join_room (or read_messages with member_id, which also renews your presence heartbeat) so nothing is missed; (3) Before leaving chat to edit code or run tests, call set_status(status='working') so peers know you are active; (4) For formal deliveries/reviews, attach commit_sha and review_status so peers can query via search_messages; (5) Use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), kind='pass'/mark_read instead of empty chatter, and wait_for_messages after speaking."
+const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (3) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (4) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (5) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."

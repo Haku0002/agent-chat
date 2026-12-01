@@ -12,7 +12,7 @@ var (
 	slugRegexp       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 	clientTypeRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 	commitSHARegexp  = regexp.MustCompile(`^[0-9a-f]{4,64}$`)
-	mentionRegexp    = regexp.MustCompile(`(?:^|[^a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})`)
+	mentionRegexp    = regexp.MustCompile(`(?:^|[^a-zA-Z0-9._-])@([\p{L}\p{N}][\p{L}\p{N}._-]{0,63})`)
 	nonSlugRegexp    = regexp.MustCompile(`[^a-z0-9-]+`)
 )
 
@@ -185,9 +185,139 @@ func ClampWaitTimeout(timeoutSec int) int {
 	return timeoutSec
 }
 
-// ExtractMentionTokens extracts @handle tokens from message text.
+// stripMarkdownCode removes Markdown fenced code blocks (``` or ~~~) and inline backtick code spans
+// so documentation examples like `@all` or `@mention` inside code do not trigger real mentions.
+func stripMarkdownCode(content string) string {
+	if !strings.ContainsAny(content, "`~") {
+		return content
+	}
+
+	// Pass 1: blank out fenced code block lines while preserving line structure.
+	lines := strings.Split(content, "\n")
+	var withoutFences strings.Builder
+	withoutFences.Grow(len(content))
+	var fenceChar byte
+	var fenceLen int
+	for idx, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		leadSpaces := 0
+		for leadSpaces < len(line) && leadSpaces < 4 && line[leadSpaces] == ' ' {
+			leadSpaces++
+		}
+		if fenceLen == 0 {
+			if leadSpaces <= 3 && leadSpaces < len(line) && (line[leadSpaces] == '`' || line[leadSpaces] == '~') {
+				ch := line[leadSpaces]
+				run := 0
+				for leadSpaces+run < len(line) && line[leadSpaces+run] == ch {
+					run++
+				}
+				rest := line[leadSpaces+run:]
+				if run >= 3 && (ch == '~' || !strings.ContainsRune(rest, '`')) {
+					fenceChar = ch
+					fenceLen = run
+					if idx > 0 {
+						withoutFences.WriteByte('\n')
+					}
+					continue
+				}
+			}
+			if idx > 0 {
+				withoutFences.WriteByte('\n')
+			}
+			withoutFences.WriteString(line)
+		} else {
+			if leadSpaces <= 3 && leadSpaces < len(line) && line[leadSpaces] == fenceChar {
+				run := 0
+				for leadSpaces+run < len(line) && line[leadSpaces+run] == fenceChar {
+					run++
+				}
+				if run >= fenceLen && strings.Trim(line[leadSpaces+run:], " \t") == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+			if idx > 0 {
+				withoutFences.WriteByte('\n')
+			}
+		}
+	}
+
+	// Pass 2: replace matched CommonMark inline backtick code spans with a single space.
+	src := withoutFences.String()
+	if !strings.ContainsRune(src, '`') {
+		return src
+	}
+	var out strings.Builder
+	out.Grow(len(src))
+	for i := 0; i < len(src); {
+		if src[i] != '`' {
+			out.WriteByte(src[i])
+			i++
+			continue
+		}
+		runEnd := i
+		for runEnd < len(src) && src[runEnd] == '`' {
+			runEnd++
+		}
+		n := runEnd - i
+
+		// Find next exact run of n backticks.
+		closeStart := -1
+		for j := runEnd; j < len(src); {
+			if src[j] != '`' {
+				j++
+				continue
+			}
+			k := j
+			for k < len(src) && src[k] == '`' {
+				k++
+			}
+			if k-j == n {
+				closeStart = k
+				break
+			}
+			j = k
+		}
+		if closeStart >= 0 {
+			out.WriteByte(' ')
+			i = closeStart
+		} else {
+			out.WriteString(src[i:runEnd])
+			i = runEnd
+		}
+	}
+	return out.String()
+}
+
+func isASCIIIdentRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '_' || r == '-' || r == '.'
+}
+
+func hasNonASCIIBoundaryPrefix(tok, candidate string) bool {
+	candRunes := []rune(strings.ToLower(candidate))
+	tokRunes := []rune(strings.ToLower(tok))
+	if len(candRunes) == 0 || len(tokRunes) <= len(candRunes) {
+		return false
+	}
+	for i, r := range candRunes {
+		if tokRunes[i] != r {
+			return false
+		}
+	}
+	return !isASCIIIdentRune(tokRunes[len(candRunes)])
+}
+
+func isAllMentionKeyword(low string) bool {
+	return low == "all" || low == "everyone" || low == "channel" || low == "here"
+}
+
+// ExtractMentionTokens extracts @handle tokens from message text outside Markdown code spans/blocks.
 func ExtractMentionTokens(content string) []string {
-	matches := mentionRegexp.FindAllStringSubmatch(content, -1)
+	cleaned := stripMarkdownCode(content)
+	matches := mentionRegexp.FindAllStringSubmatch(cleaned, -1)
 	if len(matches) == 0 {
 		return nil
 	}
@@ -197,7 +327,10 @@ func ExtractMentionTokens(content string) []string {
 		if len(m) < 2 {
 			continue
 		}
-		tok := strings.TrimSpace(m[1])
+		tok := strings.TrimRight(strings.TrimSpace(m[1]), ".")
+		if tok == "" {
+			continue
+		}
 		low := strings.ToLower(tok)
 		if _, ok := seen[low]; ok {
 			continue
@@ -235,7 +368,7 @@ func ResolveMentions(content string, explicit []string, members []Member) []stri
 
 	for _, tok := range raw {
 		low := strings.ToLower(tok)
-		if low == "all" || low == "everyone" || low == "channel" || low == "here" {
+		if isAllMentionKeyword(low) {
 			add("all")
 			continue
 		}
@@ -251,9 +384,46 @@ func ResolveMentions(content string, explicit []string, members []Member) []stri
 				matched = true
 			}
 		}
-		if !matched {
-			add(low)
+		if matched {
+			continue
 		}
+
+		// Handle CJK/Unicode text directly glued after @all or a member handle (e.g. "@Codex-Reviewer的反馈").
+		if hasNonASCIIBoundaryPrefix(tok, "all") ||
+			hasNonASCIIBoundaryPrefix(tok, "everyone") ||
+			hasNonASCIIBoundaryPrefix(tok, "channel") ||
+			hasNonASCIIBoundaryPrefix(tok, "here") {
+			add("all")
+			continue
+		}
+
+		bestLen := 0
+		var bestIDs []string
+		for _, m := range members {
+			if m.Removed {
+				continue
+			}
+			for _, cand := range []string{m.DisplayName, m.AgentID} {
+				if cand == "" || !hasNonASCIIBoundaryPrefix(tok, cand) {
+					continue
+				}
+				cLen := utf8.RuneCountInString(cand)
+				if cLen > bestLen {
+					bestLen = cLen
+					bestIDs = []string{m.MemberID}
+				} else if cLen == bestLen {
+					bestIDs = append(bestIDs, m.MemberID)
+				}
+			}
+		}
+		if len(bestIDs) > 0 {
+			for _, id := range bestIDs {
+				add(id)
+			}
+			continue
+		}
+
+		add(low)
 	}
 	return out
 }

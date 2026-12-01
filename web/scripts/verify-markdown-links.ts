@@ -207,6 +207,33 @@ try {
         }
       },
     },
+    {
+      name: "CJK @mention highlights full nickname and stops before CJK punctuation",
+      markdown: "请 @Haku-主管不是主人，以及 @Hydrogen-ChatDev。",
+      check: (html) => {
+        assert.match(
+          html,
+          /<span class="mention-pill">@Haku-主管不是主人<\/span>，以及 <span class="mention-pill">@Hydrogen-ChatDev<\/span>。/,
+        );
+      },
+    },
+    {
+      name: "inline code and fenced code @mentions are not wrapped in mention pills",
+      markdown: "示例 `@all` 和 `@mention` 不会高亮。\n\n```bash\n@Haku-主管不是主人 @all\n```",
+      check: (html) => {
+        assert.doesNotMatch(html, /class="mention-pill/);
+        assert.match(html, /<code[^>]*>@all<\/code>/);
+        assert.match(html, /<code[^>]*>@mention<\/code>/);
+      },
+    },
+    {
+      name: "email address is not highlighted as a mention pill",
+      markdown: "联系 dev@example.com 并同步 @Codex-Reviewer.",
+      check: (html) => {
+        assert.doesNotMatch(html, /@example\.com<\/span>/);
+        assert.match(html, /<span class="mention-pill">@Codex-Reviewer<\/span>\./);
+      },
+    },
   ];
 
   for (const tc of cases) {

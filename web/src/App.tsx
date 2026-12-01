@@ -15,6 +15,7 @@ import type {
   Room,
   ServerMeta,
   ThemeMode,
+  TypingEvent,
   WSEvent,
 } from "./types/domain";
 import { Sidebar } from "./components/Sidebar";
@@ -96,6 +97,8 @@ export const App: React.FC = () => {
   const [activeSlug, setActiveSlug] = useState<string>("general");
   const [members, setMembers] = useState<Member[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [typingMap, setTypingMap] = useState<Record<string, TypingEvent>>({});
+  const [typingTick, setTypingTick] = useState<number>(() => Date.now());
   const [meta, setMeta] = useState<ServerMeta | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
   const [needsToken, setNeedsToken] = useState(false);
@@ -115,6 +118,8 @@ export const App: React.FC = () => {
 
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
+  const humanNicknameRef = useRef(humanNickname);
+  humanNicknameRef.current = humanNickname;
   const socketRef = useRef<RoomSocket | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const markReadTimerRef = useRef<number | null>(null);
@@ -161,7 +166,7 @@ export const App: React.FC = () => {
   const loadRoomData = useCallback(
     async (slug: string) => {
       try {
-        const [{ room, members: roomMembers }, msgRes] = await Promise.all([
+        const [{ room, members: roomMembers, typing: activeTyping }, msgRes] = await Promise.all([
           api.listMembers(slug),
           api.readMessages(slug, 0, 200, true),
         ]);
@@ -169,6 +174,13 @@ export const App: React.FC = () => {
         setRooms((prev) => upsertRoom(prev, room));
         setMembers(roomMembers);
         setMessages(msgRes.messages);
+        const nextTyping: Record<string, TypingEvent> = {};
+        for (const t of activeTyping ?? []) {
+          if (t.typing && t.member_id) {
+            nextTyping[t.member_id] = t;
+          }
+        }
+        setTypingMap(nextTyping);
         // Adopt backend's stored human display_name if local nickname is still default "Human".
         const humanMember = roomMembers.find((m) => m.is_human);
         if (humanMember && humanMember.display_name) {
@@ -246,11 +258,40 @@ export const App: React.FC = () => {
         case "member.removed":
           if (ev.room_slug === activeSlugRef.current) {
             setMembers((prev) => prev.filter((m) => m.member_id !== ev.payload.member_id));
+            setTypingMap((prev) => {
+              if (!prev[ev.payload.member_id]) return prev;
+              const next = { ...prev };
+              delete next[ev.payload.member_id];
+              return next;
+            });
+          }
+          break;
+        case "member.typing":
+          if (ev.room_slug === activeSlugRef.current) {
+            const te = ev.payload;
+            setTypingMap((prev) => {
+              if (te.typing) {
+                return { ...prev, [te.member_id]: te };
+              }
+              if (!prev[te.member_id]) return prev;
+              const next = { ...prev };
+              delete next[te.member_id];
+              return next;
+            });
+            if (te.typing) {
+              setTypingTick(Date.now());
+            }
           }
           break;
         case "message.created":
           if (ev.room_slug === activeSlugRef.current) {
             setMessages((prev) => upsertMessage(prev, ev.payload));
+            setTypingMap((prev) => {
+              if (!prev[ev.payload.member_id]) return prev;
+              const next = { ...prev };
+              delete next[ev.payload.member_id];
+              return next;
+            });
             scheduleMarkHumanRead(ev.room_slug, ev.payload.seq);
           }
           break;
@@ -279,6 +320,82 @@ export const App: React.FC = () => {
       }
     };
   }, [bootstrap, loadRoomData, scheduleMarkHumanRead]);
+
+  useEffect(() => {
+    setTypingMap({});
+  }, [activeSlug]);
+
+  useEffect(() => {
+    if (Object.keys(typingMap).length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setTypingTick(now);
+      setTypingMap((prev) => {
+        let changed = false;
+        const next: Record<string, TypingEvent> = {};
+        for (const [id, ev] of Object.entries(prev)) {
+          const exp = ev.expires_at ? Date.parse(ev.expires_at) : now + 6000;
+          if (!Number.isNaN(exp) && exp <= now) {
+            changed = true;
+            continue;
+          }
+          next[id] = ev;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [typingMap]);
+
+  const handleTypingChange = useCallback((typing: boolean) => {
+    const slug = activeSlugRef.current;
+    if (!slug) return;
+    void api
+      .setTyping(slug, {
+        display_name: humanNicknameRef.current,
+        is_human: true,
+        typing,
+      })
+      .catch(() => {
+        // Ephemeral typing signal; ignore transient errors.
+      });
+  }, []);
+
+  const { typingNames, workingNames } = useMemo(() => {
+    const memberById = new Map(members.map((m) => [m.member_id, m]));
+    const typingList: string[] = [];
+    const seenTyping = new Set<string>();
+    const addTyping = (name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed || seenTyping.has(trimmed)) return;
+      seenTyping.add(trimmed);
+      typingList.push(trimmed);
+    };
+
+    for (const ev of Object.values(typingMap)) {
+      if (!ev.typing) continue;
+      if (ev.expires_at) {
+        const exp = Date.parse(ev.expires_at);
+        if (!Number.isNaN(exp) && exp <= typingTick) continue;
+      }
+      const liveMember = memberById.get(ev.member_id);
+      addTyping(liveMember?.display_name || ev.display_name);
+    }
+
+    const workingList: string[] = [];
+    const seenWorking = new Set<string>();
+    for (const m of members) {
+      if (m.is_human || m.removed) continue;
+      if (m.status === "thinking") {
+        addTyping(m.display_name);
+      } else if (m.status === "working" && !seenTyping.has(m.display_name) && !seenWorking.has(m.display_name)) {
+        seenWorking.add(m.display_name);
+        workingList.push(m.display_name);
+      }
+    }
+
+    return { typingNames: typingList, workingNames: workingList };
+  }, [members, typingMap, typingTick]);
 
   // Debounced server-backed search (supports commit SHA prefix & older history).
   useEffect(() => {
@@ -647,6 +764,9 @@ export const App: React.FC = () => {
           humanNickname={humanNickname}
           replyTo={replyTo}
           sending={sending}
+          typingNames={typingNames}
+          workingNames={workingNames}
+          onTypingChange={handleTypingChange}
           onUpdateNickname={handleUpdateNickname}
           onCancelReply={cancelReply}
           onSend={handleSend}
