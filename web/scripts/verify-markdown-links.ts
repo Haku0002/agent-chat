@@ -276,7 +276,35 @@ try {
   });
   assert.ok(parsedQuestion && parsedQuestion.type === "question.created" && parsedQuestion.payload.id === "qst_test123");
   console.log("PASS: parseWSEvent preserves question.created events");
-  console.log(`All ${cases.length + 2} Web UI verification cases passed.`);
+
+  const humanIds = new Set(["human_general"]);
+  const humanNames = ["haku"];
+  assert.strictEqual(
+    domainMod.isMessageMentioningHuman(
+      { seq: 10, room_slug: "general", member_id: "mem_1", author_name: "Claude", author_is_human: false, kind: "chat", content: "@Haku hi", mentions: ["human_general"], is_decision: false, created_at: "" },
+      humanIds,
+      humanNames,
+    ),
+    true,
+  );
+  assert.strictEqual(
+    domainMod.isMessageMentioningHuman(
+      { seq: 11, room_slug: "general", member_id: "mem_1", author_name: "Claude", author_is_human: false, kind: "chat", content: "old nick", mentions: ["haku-主管不是主人"], is_decision: false, created_at: "" },
+      humanIds,
+      humanNames,
+    ),
+    true,
+  );
+  assert.strictEqual(
+    domainMod.isMessageMentioningHuman(
+      { seq: 12, room_slug: "general", member_id: "human_general", author_name: "Haku", author_is_human: true, kind: "chat", content: "@all", mentions: ["all"], is_decision: false, created_at: "" },
+      humanIds,
+      humanNames,
+    ),
+    false,
+  );
+  console.log("PASS: isMessageMentioningHuman matches human_id, @all, and renamed nickname prefixes");
+  console.log(`All ${cases.length + 3} Web UI verification cases passed.`);
 } finally {
   await server.close();
 }

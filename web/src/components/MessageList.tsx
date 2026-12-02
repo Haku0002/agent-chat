@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
+  ArrowUp,
+  AtSign,
   Check,
   CheckCircle2,
+  ChevronUp,
   ClipboardList,
   Copy,
   CornerUpLeft,
@@ -39,7 +42,15 @@ interface MessageListProps {
   onlyDecisions: boolean;
   searchQuery: string;
   searching: boolean;
+  hasOlderMessages: boolean;
+  loadingOlder: boolean;
+  humanMentions: Message[];
+  unreadMentions: Message[];
+  mentionReplayNonce: number;
   theme: ThemeMode;
+  onLoadOlderMessages: () => Promise<void>;
+  onEnsureSeqLoaded: (seq: number) => Promise<boolean>;
+  onAckMentionSeq: (seq: number) => void;
   onReply: (msg: Message) => void;
   onToggleDecision: (msg: Message) => Promise<void>;
   onAnswerQuestion: (
@@ -176,6 +187,7 @@ interface MessageRowProps {
   role: string;
   replyTargetAuthor?: string;
   replyTargetPreview?: string;
+  isMentionMe: boolean;
   flashed: boolean;
   theme: ThemeMode;
   onReply: (msg: Message) => void;
@@ -199,6 +211,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
   role,
   replyTargetAuthor,
   replyTargetPreview,
+  isMentionMe,
   flashed,
   theme,
   onReply,
@@ -245,6 +258,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
     "msg-row",
     msg.kind === "proposal" ? "kind-proposal" : "",
     msg.is_decision ? "is-decision" : "",
+    isMentionMe ? "is-mention-me" : "",
     flashed ? "flash" : "",
   ]
     .filter(Boolean)
@@ -440,7 +454,15 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   onlyDecisions,
   searchQuery,
   searching,
+  hasOlderMessages,
+  loadingOlder,
+  humanMentions,
+  unreadMentions,
+  mentionReplayNonce,
   theme,
+  onLoadOlderMessages,
+  onEnsureSeqLoaded,
+  onAckMentionSeq,
   onReply,
   onToggleDecision,
   onAnswerQuestion,
@@ -452,9 +474,13 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  const prependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const [pinnedBottom, setPinnedBottom] = useState(true);
   const [flashSeq, setFlashSeq] = useState<number | null>(null);
   const [lightboxAtt, setLightboxAtt] = useState<Attachment | null>(null);
+  const [playbackQueue, setPlaybackQueue] = useState<number[]>([]);
+  const [playbackIdx, setPlaybackIdx] = useState(0);
+  const lastReplayNonceRef = useRef(mentionReplayNonce);
 
   useEffect(() => {
     if (!lightboxAtt) return;
@@ -508,10 +534,19 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
     return out;
   }, [messages]);
 
-  // Reset scroll to bottom when channel switches.
+  const humanMentionSeqSet = useMemo(() => {
+    const s = new Set<number>();
+    for (const m of humanMentions) s.add(m.seq);
+    return s;
+  }, [humanMentions]);
+
+  // Reset scroll to bottom and clear mention playback when channel switches.
   useEffect(() => {
     pinnedRef.current = true;
+    prependAnchorRef.current = null;
     setPinnedBottom(true);
+    setPlaybackQueue([]);
+    setPlaybackIdx(0);
     const id = window.requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (el) {
@@ -521,9 +556,20 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
     return () => window.cancelAnimationFrame(id);
   }, [roomSlug]);
 
-  // Keep pinned to bottom as new messages arrive when near bottom (unless actively filtering).
+  // Preserve scroll position cleanly when prepending older history pages.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = scrollRef.current;
+    if (anchor && el) {
+      const delta = el.scrollHeight - anchor.prevHeight;
+      el.scrollTop = anchor.prevTop + Math.max(0, delta);
+      prependAnchorRef.current = null;
+    }
+  }, [visibleMessages.length]);
+
+  // Keep pinned to bottom as new messages arrive when near bottom (unless actively filtering or prepending).
   useEffect(() => {
-    if (!pinnedRef.current || isFiltered) return;
+    if (!pinnedRef.current || isFiltered || prependAnchorRef.current) return;
     const id = window.requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (el) {
@@ -544,13 +590,107 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
     }
   }, []);
 
-  const jumpToSeq = useCallback((seq: number) => {
-    const target = document.getElementById(`msg-seq-${seq}`);
-    if (!target) return;
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
-    setFlashSeq(seq);
-    window.setTimeout(() => setFlashSeq((prev) => (prev === seq ? null : prev)), 1400);
-  }, []);
+  const jumpToSeq = useCallback(
+    (seq: number) => {
+      const scrollAndFlash = () => {
+        const target = document.getElementById(`msg-seq-${seq}`);
+        if (!target) return false;
+        pinnedRef.current = false;
+        setPinnedBottom(false);
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        setFlashSeq(seq);
+        window.setTimeout(() => setFlashSeq((prev) => (prev === seq ? null : prev)), 1800);
+        return true;
+      };
+      if (scrollAndFlash()) return;
+      void onEnsureSeqLoaded(seq).then((loaded) => {
+        if (!loaded) return;
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            scrollAndFlash();
+          });
+        });
+      });
+    },
+    [onEnsureSeqLoaded],
+  );
+
+  const handleLoadOlderClick = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+      pinnedRef.current = false;
+      setPinnedBottom(false);
+    }
+    void onLoadOlderMessages();
+  }, [onLoadOlderMessages]);
+
+  const startMentionPlayback = useCallback(
+    (source: Message[]) => {
+      if (source.length === 0) return;
+      const queue = source.map((m) => m.seq);
+      setPlaybackQueue(queue);
+      setPlaybackIdx(0);
+      const firstSeq = queue[0]!;
+      jumpToSeq(firstSeq);
+      onAckMentionSeq(firstSeq);
+    },
+    [jumpToSeq, onAckMentionSeq],
+  );
+
+  // Triggered when user clicks the header @ replay button.
+  useEffect(() => {
+    if (mentionReplayNonce === lastReplayNonceRef.current) return;
+    lastReplayNonceRef.current = mentionReplayNonce;
+    const src = unreadMentions.length > 0 ? unreadMentions : humanMentions;
+    startMentionPlayback(src);
+  }, [mentionReplayNonce, unreadMentions, humanMentions, startMentionPlayback]);
+
+  // Append newly arrived unread mentions to an active playback queue automatically.
+  useEffect(() => {
+    if (playbackQueue.length === 0 || unreadMentions.length === 0) return;
+    const missing = unreadMentions
+      .map((m) => m.seq)
+      .filter((seq) => !playbackQueue.includes(seq));
+    if (missing.length > 0) {
+      setPlaybackQueue((prev) => [...prev, ...missing]);
+    }
+  }, [unreadMentions, playbackQueue]);
+
+  const stepMention = useCallback(
+    (delta: number) => {
+      if (playbackQueue.length === 0) return;
+      const nextIdx = playbackIdx + delta;
+      if (nextIdx >= playbackQueue.length) {
+        const lastSeq = playbackQueue[playbackQueue.length - 1];
+        if (lastSeq !== undefined) onAckMentionSeq(lastSeq);
+        setPlaybackQueue([]);
+        setPlaybackIdx(0);
+        return;
+      }
+      if (nextIdx < 0) return;
+      setPlaybackIdx(nextIdx);
+      const targetSeq = playbackQueue[nextIdx]!;
+      jumpToSeq(targetSeq);
+      onAckMentionSeq(targetSeq);
+    },
+    [playbackQueue, playbackIdx, jumpToSeq, onAckMentionSeq],
+  );
+
+  const dismissAllMentions = useCallback(() => {
+    const latestUnread = unreadMentions[unreadMentions.length - 1]?.seq;
+    const latestQueued = playbackQueue[playbackQueue.length - 1];
+    const maxSeq = Math.max(latestUnread ?? 0, latestQueued ?? 0);
+    if (maxSeq > 0) onAckMentionSeq(maxSeq);
+    setPlaybackQueue([]);
+    setPlaybackIdx(0);
+  }, [unreadMentions, playbackQueue, onAckMentionSeq]);
+
+  const activePlaybackSeq = playbackQueue[playbackIdx];
+  const activePlaybackMsg = activePlaybackSeq !== undefined ? messageBySeq.get(activePlaybackSeq) : undefined;
+  const activePlaybackPreview = activePlaybackMsg
+    ? activePlaybackMsg.content.replace(/\s+/g, " ").trim().slice(0, 64)
+    : "";
 
   const scrollToLatest = useCallback(() => {
     const el = scrollRef.current;
@@ -601,6 +741,23 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
       )}
 
       <div className="stream-scroll" ref={scrollRef} onScroll={handleScroll}>
+        {hasOlderMessages && !isFiltered && visibleMessages.length > 0 && (
+          <div className="load-older-bar">
+            <button
+              type="button"
+              className="btn load-older-btn"
+              disabled={loadingOlder}
+              onClick={handleLoadOlderClick}
+            >
+              <ChevronUp size={13} />
+              <span>
+                {loadingOlder
+                  ? "正在加载更早历史..."
+                  : `加载更早消息（#${visibleMessages[0]?.seq ?? 1} 之前）`}
+              </span>
+            </button>
+          </div>
+        )}
         {visibleMessages.length === 0 ? (
           <div className="empty-stream">
             <MessageSquarePlus size={26} color="var(--signal-accent)" />
@@ -642,6 +799,7 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                 role={meta?.role ?? ""}
                 replyTargetAuthor={replyTarget?.author_name}
                 replyTargetPreview={replyTarget ? replyTarget.content.slice(0, 90) : undefined}
+                isMentionMe={humanMentionSeqSet.has(m.seq)}
                 flashed={flashSeq === m.seq}
                 theme={theme}
                 onReply={onReply}
@@ -658,11 +816,99 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
         )}
       </div>
 
-      {!pinnedBottom && !isFiltered && visibleMessages.length > 0 && (
-        <button type="button" className="jump-latest" onClick={scrollToLatest}>
-          <ArrowDown size={13} />
-          <span>Jump to latest (#{messages[messages.length - 1]?.seq ?? 0})</span>
-        </button>
+      {!isFiltered && (playbackQueue.length > 0 || unreadMentions.length > 0 || (!pinnedBottom && visibleMessages.length > 0)) && (
+        <div className="stream-floating-dock">
+          {playbackQueue.length > 0 ? (
+            <div className="mention-player" role="region" aria-label="Mention playback">
+              <span className="mention-player-badge mono tabular">
+                <AtSign size={12} />
+                <span>
+                  {playbackIdx + 1}/{playbackQueue.length}
+                </span>
+              </span>
+              {activePlaybackMsg && (
+                <button
+                  type="button"
+                  className="mention-player-preview"
+                  title="点击定位到当前提及消息"
+                  onClick={() => jumpToSeq(activePlaybackMsg.seq)}
+                >
+                  <span className="mono">#{activePlaybackMsg.seq}</span>
+                  {" · "}
+                  <strong>{activePlaybackMsg.author_name}</strong>
+                  {activePlaybackPreview ? `：${activePlaybackPreview}` : ""}
+                </button>
+              )}
+              <div className="mention-player-actions">
+                <button
+                  type="button"
+                  className="icon-btn mention-step-btn"
+                  disabled={playbackIdx <= 0}
+                  title="上一条 @提及"
+                  aria-label="Previous mention"
+                  onClick={() => stepMention(-1)}
+                >
+                  <ArrowUp size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary mention-next-btn"
+                  onClick={() => stepMention(1)}
+                >
+                  {playbackIdx + 1 >= playbackQueue.length ? (
+                    <>
+                      <Check size={12} />
+                      <span>看完</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>下一条</span>
+                      <ArrowDown size={12} />
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn mention-step-btn"
+                  title="关闭并全部标记已看"
+                  aria-label="Dismiss mentions"
+                  onClick={dismissAllMentions}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+          ) : unreadMentions.length > 0 ? (
+            <div className="mention-pill-wrap" role="region" aria-label="Unread mentions">
+              <button
+                type="button"
+                className="mention-pill-trigger"
+                onClick={() => startMentionPlayback(unreadMentions)}
+              >
+                <AtSign size={13} />
+                <span className="tabular">
+                  {unreadMentions.length} 条 @提及 · 点击逐条查看
+                </span>
+              </button>
+              <button
+                type="button"
+                className="mention-pill-clear"
+                title="全部标记已看"
+                aria-label="Mark all mentions seen"
+                onClick={dismissAllMentions}
+              >
+                <Check size={12} />
+              </button>
+            </div>
+          ) : null}
+
+          {!pinnedBottom && visibleMessages.length > 0 && (
+            <button type="button" className="jump-latest-inline" onClick={scrollToLatest}>
+              <ArrowDown size={13} />
+              <span>最新 (#{messages[messages.length - 1]?.seq ?? 0})</span>
+            </button>
+          )}
+        </div>
       )}
 
       {lightboxAtt && (

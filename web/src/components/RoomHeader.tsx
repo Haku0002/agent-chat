@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  AtSign,
   CheckCircle2,
   Download,
   Pause,
@@ -18,11 +19,14 @@ import type { Room } from "../types/domain";
 interface RoomHeaderProps {
   room: Room;
   decisionCount: number;
+  mentionCount: number;
+  unreadMentionCount: number;
   memberCount: number;
   onlyDecisions: boolean;
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
   onToggleOnlyDecisions: () => void;
+  onReplayMentions: () => void;
   onTogglePause: () => Promise<void>;
   onToggleArchive: () => Promise<void>;
   onResetTurns: () => Promise<void>;
@@ -37,11 +41,14 @@ interface RoomHeaderProps {
 export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
   room,
   decisionCount,
+  mentionCount,
+  unreadMentionCount,
   memberCount,
   onlyDecisions,
   searchQuery,
   onSearchQueryChange,
   onToggleOnlyDecisions,
+  onReplayMentions,
   onTogglePause,
   onToggleArchive,
   onResetTurns,
@@ -238,6 +245,24 @@ export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
               </button>
             )}
           </div>
+
+          {mentionCount > 0 && (
+            <button
+              type="button"
+              className={unreadMentionCount > 0 ? "btn btn-mention-hdr has-unread" : "btn btn-mention-hdr"}
+              onClick={onReplayMentions}
+              title={
+                unreadMentionCount > 0
+                  ? `${unreadMentionCount} 条未读 @提及（共 ${mentionCount} 条）— 点击逐条查看`
+                  : `回放本频道全部 ${mentionCount} 条 @提及`
+              }
+            >
+              <AtSign size={13} />
+              <span className="tabular">
+                {unreadMentionCount > 0 ? `${unreadMentionCount}` : mentionCount}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

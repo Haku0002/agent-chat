@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -697,5 +698,68 @@ func TestQuestionAPIFlowAnswerAndCancel(t *testing.T) {
 	_ = rCancel.Body.Close()
 	if cancelWrap.Question.Status != domain.QuestionCancelled {
 		t.Fatalf("expected cancelled status, got %+v", cancelWrap.Question)
+	}
+}
+
+func TestReadMessagesTailAndBeforeSeqPagination(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx := context.Background()
+
+	zero := 0
+	if _, err := svc.UpdateRoom(ctx, "general", domain.UpdateRoomInput{MaxAutoTurns: &zero}); err != nil {
+		t.Fatalf("set unlimited turns: %v", err)
+	}
+	bot, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "PagerBot",
+		ConversationRef: "pager-1",
+	})
+	if err != nil {
+		t.Fatalf("join bot: %v", err)
+	}
+
+	const total = 230
+	for i := 1; i <= total; i++ {
+		if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+			Room:     "general",
+			MemberID: bot.Member.MemberID,
+			Content:  fmt.Sprintf("msg #%d", i),
+		}); err != nil {
+			t.Fatalf("post #%d: %v", i, err)
+		}
+	}
+
+	// 1. tail=1&limit=200 must return the LATEST 200 messages (#31..#230) in ascending order with has_more=true.
+	respTail, err := http.Get(ts.URL + "/api/v1/rooms/general/messages?tail=1&limit=200&include_passes=1")
+	if err != nil || respTail.StatusCode != http.StatusOK {
+		t.Fatalf("GET tail failed: resp=%v err=%v", respTail, err)
+	}
+	var tailRes domain.ReadMessagesResult
+	if err := json.NewDecoder(respTail.Body).Decode(&tailRes); err != nil {
+		t.Fatalf("decode tailRes: %v", err)
+	}
+	_ = respTail.Body.Close()
+	if len(tailRes.Messages) != 200 || !tailRes.HasMore || tailRes.LatestSeq != total {
+		t.Fatalf("unexpected tailRes meta: len=%d has_more=%v latest=%d", len(tailRes.Messages), tailRes.HasMore, tailRes.LatestSeq)
+	}
+	if tailRes.Messages[0].Seq != 31 || tailRes.Messages[199].Seq != 230 {
+		t.Fatalf("expected #31..#230 ascending, got #%d..#%d", tailRes.Messages[0].Seq, tailRes.Messages[199].Seq)
+	}
+
+	// 2. before_seq=31&limit=200 must return #1..#30 in ascending order with has_more=false.
+	respOlder, err := http.Get(ts.URL + "/api/v1/rooms/general/messages?before_seq=31&limit=200&include_passes=1")
+	if err != nil || respOlder.StatusCode != http.StatusOK {
+		t.Fatalf("GET before_seq failed: resp=%v err=%v", respOlder, err)
+	}
+	var olderRes domain.ReadMessagesResult
+	if err := json.NewDecoder(respOlder.Body).Decode(&olderRes); err != nil {
+		t.Fatalf("decode olderRes: %v", err)
+	}
+	_ = respOlder.Body.Close()
+	if len(olderRes.Messages) != 30 || olderRes.HasMore {
+		t.Fatalf("expected 30 older messages with has_more=false, got len=%d has_more=%v", len(olderRes.Messages), olderRes.HasMore)
+	}
+	if olderRes.Messages[0].Seq != 1 || olderRes.Messages[29].Seq != 30 {
+		t.Fatalf("expected #1..#30 ascending, got #%d..#%d", olderRes.Messages[0].Seq, olderRes.Messages[29].Seq)
 	}
 }

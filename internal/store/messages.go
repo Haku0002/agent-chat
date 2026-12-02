@@ -126,18 +126,40 @@ func (s *Store) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (
 		}
 		afterSeq = m.LastReadSeq
 	}
-	if afterSeq < 0 {
-		return domain.ReadMessagesResult{}, domain.NewError(domain.ErrInvalidArgument, "after_seq must be >= 0", "")
-	}
 	limit := domain.ClampReadLimit(in.Limit)
 
-	query := `SELECT ` + messageSelectCols + ` FROM messages WHERE room_slug = ? AND seq > ?`
-	if !in.IncludePasses {
-		query += ` AND kind != 'pass'`
+	var (
+		rows    *sql.Rows
+		reverse bool
+	)
+	switch {
+	case in.BeforeSeq > 0:
+		query := `SELECT ` + messageSelectCols + ` FROM messages WHERE room_slug = ? AND seq < ?`
+		if !in.IncludePasses {
+			query += ` AND kind != 'pass'`
+		}
+		query += ` ORDER BY seq DESC LIMIT ?`
+		rows, err = s.reader.QueryContext(ctx, query, room.Slug, in.BeforeSeq, limit+1)
+		reverse = true
+	case in.Tail:
+		query := `SELECT ` + messageSelectCols + ` FROM messages WHERE room_slug = ?`
+		if !in.IncludePasses {
+			query += ` AND kind != 'pass'`
+		}
+		query += ` ORDER BY seq DESC LIMIT ?`
+		rows, err = s.reader.QueryContext(ctx, query, room.Slug, limit+1)
+		reverse = true
+	default:
+		if afterSeq < 0 {
+			return domain.ReadMessagesResult{}, domain.NewError(domain.ErrInvalidArgument, "after_seq must be >= 0", "")
+		}
+		query := `SELECT ` + messageSelectCols + ` FROM messages WHERE room_slug = ? AND seq > ?`
+		if !in.IncludePasses {
+			query += ` AND kind != 'pass'`
+		}
+		query += ` ORDER BY seq ASC LIMIT ?`
+		rows, err = s.reader.QueryContext(ctx, query, room.Slug, afterSeq, limit+1)
 	}
-	query += ` ORDER BY seq ASC LIMIT ?`
-
-	rows, err := s.reader.QueryContext(ctx, query, room.Slug, afterSeq, limit+1)
 	if err != nil {
 		return domain.ReadMessagesResult{}, fmt.Errorf("read messages: %w", err)
 	}
@@ -159,6 +181,11 @@ func (s *Store) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (
 	if len(msgs) > limit {
 		hasMore = true
 		msgs = msgs[:limit]
+	}
+	if reverse && len(msgs) > 1 {
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
 	}
 	s.hydrateMessageQuestions(ctx, msgs)
 

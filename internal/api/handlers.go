@@ -346,7 +346,9 @@ func (h *Handlers) ReadMessages(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	memberID := strings.TrimSpace(q.Get("member_id"))
 	markRead := q.Get("mark_read") == "true" || q.Get("mark_read") == "1"
-	useCursor := !q.Has("after_seq") && memberID != ""
+	tail := q.Get("tail") == "true" || q.Get("tail") == "1"
+	beforeSeq, _ := strconv.ParseInt(q.Get("before_seq"), 10, 64)
+	useCursor := !q.Has("after_seq") && !tail && beforeSeq == 0 && memberID != ""
 	afterSeq, _ := strconv.ParseInt(q.Get("after_seq"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	includePasses := q.Get("include_passes") == "true" || q.Get("include_passes") == "1"
@@ -355,6 +357,8 @@ func (h *Handlers) ReadMessages(w http.ResponseWriter, r *http.Request) {
 		Room:            slug,
 		MemberID:        memberID,
 		AfterSeq:        afterSeq,
+		BeforeSeq:       beforeSeq,
+		Tail:            tail,
 		UseMemberCursor: useCursor,
 		MarkRead:        markRead,
 		Limit:           limit,

@@ -73,6 +73,28 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function isMessageMentioningHuman(
+  msg: Message,
+  humanMemberIds: ReadonlySet<string>,
+  humanNamesLower: readonly string[],
+): boolean {
+  if (msg.author_is_human || msg.kind === "pass") return false;
+  for (const rawTarget of msg.mentions ?? []) {
+    const t = rawTarget.trim().toLowerCase();
+    if (!t) continue;
+    if (t === "all" || humanMemberIds.has(rawTarget) || humanMemberIds.has(t)) {
+      return true;
+    }
+    for (const name of humanNamesLower) {
+      if (!name) continue;
+      if (t === name || t.startsWith(`${name}-`) || name.startsWith(`${t}-`)) {
+        return true;
+      }
+    }
+  }
+  return Boolean(msg.question);
+}
+
 export type QuestionStatus = "open" | "answered" | "cancelled";
 
 export interface QuestionOption {

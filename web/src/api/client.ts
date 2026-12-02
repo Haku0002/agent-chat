@@ -212,15 +212,25 @@ export const api = {
 
   async readMessages(
     slug: string,
-    afterSeq = 0,
-    limit = 200,
-    includePasses = true,
+    opts?: {
+      afterSeq?: number;
+      beforeSeq?: number;
+      tail?: boolean;
+      limit?: number;
+      includePasses?: boolean;
+    },
   ): Promise<{ messages: Message[]; latest_seq: number; has_more: boolean }> {
     const q = new URLSearchParams({
-      after_seq: String(afterSeq),
-      limit: String(limit),
-      include_passes: includePasses ? "true" : "false",
+      limit: String(opts?.limit ?? 200),
+      include_passes: (opts?.includePasses ?? true) ? "true" : "false",
     });
+    if (opts?.beforeSeq && opts.beforeSeq > 0) {
+      q.set("before_seq", String(opts.beforeSeq));
+    } else if (opts?.tail) {
+      q.set("tail", "true");
+    } else {
+      q.set("after_seq", String(opts?.afterSeq ?? 0));
+    }
     return request(`/api/v1/rooms/${encodeURIComponent(slug)}/messages?${q.toString()}`);
   },
 

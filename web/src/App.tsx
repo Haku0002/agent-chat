@@ -7,18 +7,19 @@ import {
   setStoredNickname,
   setStoredToken,
 } from "./api/client";
-import type {
-  Attachment,
-  ConnectionState,
-  Member,
-  Message,
-  PostableKind,
-  QuestionItemAnswer,
-  Room,
-  ServerMeta,
-  ThemeMode,
-  TypingEvent,
-  WSEvent,
+import {
+  type Attachment,
+  type ConnectionState,
+  type Member,
+  type Message,
+  type PostableKind,
+  type QuestionItemAnswer,
+  type Room,
+  type ServerMeta,
+  type ThemeMode,
+  type TypingEvent,
+  type WSEvent,
+  isMessageMentioningHuman,
 } from "./types/domain";
 import { Sidebar } from "./components/Sidebar";
 import { MembersPanel } from "./components/MembersPanel";
@@ -86,6 +87,34 @@ function upsertMessage(messages: Message[], updated: Message): Message[] {
   return next;
 }
 
+function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
+  if (existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, Message>();
+  for (const m of existing) bySeq.set(m.seq, m);
+  for (const m of incoming) bySeq.set(m.seq, m);
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function readAckMentionSeq(slug: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(`agentchat_ack_mention_seq_${slug}`);
+    if (raw === null) return null;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAckMentionSeq(slug: string, seq: number): void {
+  try {
+    window.localStorage.setItem(`agentchat_ack_mention_seq_${slug}`, String(Math.max(0, seq)));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
@@ -99,6 +128,10 @@ export const App: React.FC = () => {
   const [activeSlug, setActiveSlug] = useState<string>("general");
   const [members, setMembers] = useState<Member[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [ackMentionSeq, setAckMentionSeq] = useState<number>(0);
+  const [mentionReplayNonce, setMentionReplayNonce] = useState<number>(0);
   const [typingMap, setTypingMap] = useState<Record<string, TypingEvent>>({});
   const [typingTick, setTypingTick] = useState<number>(() => Date.now());
   const [meta, setMeta] = useState<ServerMeta | null>(null);
@@ -124,6 +157,10 @@ export const App: React.FC = () => {
 
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const hasOlderRef = useRef(hasOlderMessages);
+  hasOlderRef.current = hasOlderMessages;
   const humanNicknameRef = useRef(humanNickname);
   humanNicknameRef.current = humanNickname;
   const socketRef = useRef<RoomSocket | null>(null);
@@ -174,12 +211,35 @@ export const App: React.FC = () => {
       try {
         const [{ room, members: roomMembers, typing: activeTyping }, msgRes] = await Promise.all([
           api.listMembers(slug),
-          api.readMessages(slug, 0, 200, true),
+          api.readMessages(slug, { tail: true, limit: 200, includePasses: true }),
         ]);
         if (activeSlugRef.current !== slug) return;
         setRooms((prev) => upsertRoom(prev, room));
         setMembers(roomMembers);
-        setMessages(msgRes.messages);
+        const alreadyInRoom = messagesRef.current.length > 0 && messagesRef.current[0]?.room_slug === slug;
+        if (alreadyInRoom) {
+          const merged = mergeMessages(messagesRef.current, msgRes.messages);
+          setMessages(merged);
+          setHasOlderMessages(msgRes.has_more && (merged[0]?.seq ?? 1) > 1);
+        } else {
+          setMessages(msgRes.messages);
+          setHasOlderMessages(msgRes.has_more);
+        }
+
+        const storedAck = readAckMentionSeq(slug);
+        if (storedAck !== null) {
+          setAckMentionSeq(storedAck);
+        } else {
+          let lastHumanSeq = 0;
+          for (const m of msgRes.messages) {
+            if (m.author_is_human && m.seq > lastHumanSeq) {
+              lastHumanSeq = m.seq;
+            }
+          }
+          setAckMentionSeq(lastHumanSeq);
+          writeAckMentionSeq(slug, lastHumanSeq);
+        }
+
         const nextTyping: Record<string, TypingEvent> = {};
         for (const t of activeTyping ?? []) {
           if (t.typing && t.member_id) {
@@ -210,6 +270,57 @@ export const App: React.FC = () => {
     },
     [scheduleMarkHumanRead],
   );
+
+  const handleLoadOlderMessages = useCallback(async () => {
+    const slug = activeSlugRef.current;
+    const cur = messagesRef.current;
+    const oldestSeq = cur[0]?.seq ?? 0;
+    if (!slug || oldestSeq <= 1 || !hasOlderRef.current || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const older = await api.readMessages(slug, {
+        beforeSeq: oldestSeq,
+        limit: 200,
+        includePasses: true,
+      });
+      if (activeSlugRef.current !== slug) return;
+      setMessages((prev) => mergeMessages(prev, older.messages));
+      setHasOlderMessages(older.has_more);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "加载更早消息失败");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadingOlder, notify]);
+
+  const handleEnsureSeqLoaded = useCallback(async (targetSeq: number): Promise<boolean> => {
+    const slug = activeSlugRef.current;
+    if (!slug || targetSeq <= 0) return false;
+    let cur = messagesRef.current;
+    if (cur.some((m) => m.seq === targetSeq)) return true;
+    let oldestSeq = cur[0]?.seq ?? 0;
+    let canLoad = hasOlderRef.current;
+    let pages = 0;
+    while (canLoad && oldestSeq > targetSeq && pages < 10) {
+      pages += 1;
+      const older = await api.readMessages(slug, {
+        beforeSeq: oldestSeq,
+        limit: 200,
+        includePasses: true,
+      });
+      if (activeSlugRef.current !== slug) return false;
+      cur = mergeMessages(cur, older.messages);
+      messagesRef.current = cur;
+      setMessages(cur);
+      canLoad = older.has_more;
+      hasOlderRef.current = canLoad;
+      setHasOlderMessages(canLoad);
+      if (older.messages.length === 0) break;
+      oldestSeq = cur[0]?.seq ?? 0;
+      if (cur.some((m) => m.seq === targetSeq)) return true;
+    }
+    return cur.some((m) => m.seq === targetSeq);
+  }, []);
 
   const bootstrap = useCallback(async () => {
     try {
@@ -513,17 +624,64 @@ export const App: React.FC = () => {
     [messages],
   );
 
-  // Surface unanswered questionnaires in the browser tab title so the user never misses one.
+  const { humanMemberIds, humanNamesLower } = useMemo(() => {
+    const ids = new Set<string>([`human_${activeRoom.slug}`]);
+    const names: string[] = [];
+    if (humanNickname.trim()) {
+      names.push(humanNickname.trim().toLowerCase());
+    }
+    for (const m of members) {
+      if (m.is_human) {
+        ids.add(m.member_id);
+        if (m.display_name.trim()) {
+          const low = m.display_name.trim().toLowerCase();
+          if (!names.includes(low)) names.push(low);
+        }
+      }
+    }
+    return { humanMemberIds: ids, humanNamesLower: names };
+  }, [activeRoom.slug, humanNickname, members]);
+
+  const humanMentions = useMemo(
+    () =>
+      messages.filter((m) =>
+        isMessageMentioningHuman(m, humanMemberIds, humanNamesLower),
+      ),
+    [messages, humanMemberIds, humanNamesLower],
+  );
+
+  const unreadMentions = useMemo(
+    () => humanMentions.filter((m) => m.seq > ackMentionSeq),
+    [humanMentions, ackMentionSeq],
+  );
+
+  const handleAckMentionSeq = useCallback((seq: number) => {
+    const slug = activeSlugRef.current;
+    setAckMentionSeq((prev) => {
+      const next = Math.max(prev, seq);
+      writeAckMentionSeq(slug, next);
+      return next;
+    });
+  }, []);
+
+  const handleReplayMentions = useCallback(() => {
+    setMentionReplayNonce((n) => n + 1);
+  }, []);
+
+  // Surface unanswered questionnaires & unread @mentions in the browser tab title.
   const totalOpenQuestions = useMemo(
     () => rooms.reduce((sum, r) => sum + (r.archived ? 0 : (r.open_question_count ?? 0)), 0),
     [rooms],
   );
   useEffect(() => {
+    const badges: string[] = [];
+    if (totalOpenQuestions > 0) badges.push(`?${totalOpenQuestions}`);
+    if (unreadMentions.length > 0) badges.push(`@${unreadMentions.length}`);
     document.title =
-      totalOpenQuestions > 0
-        ? `(?${totalOpenQuestions}) AgentChat — Multi-Agent Live War Room`
+      badges.length > 0
+        ? `(${badges.join(" ")}) AgentChat — Multi-Agent Live War Room`
         : "AgentChat — Multi-Agent Live War Room";
-  }, [totalOpenQuestions]);
+  }, [totalOpenQuestions, unreadMentions.length]);
 
   const handleAnswerQuestion = useCallback(
     async (questionId: string, answers: QuestionItemAnswer[], note: string) => {
@@ -880,11 +1038,14 @@ export const App: React.FC = () => {
         <RoomHeader
           room={activeRoom}
           decisionCount={decisionCount}
+          mentionCount={humanMentions.length}
+          unreadMentionCount={unreadMentions.length}
           memberCount={members.length}
           onlyDecisions={onlyDecisions}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
           onToggleOnlyDecisions={toggleOnlyDecisions}
+          onReplayMentions={handleReplayMentions}
           onTogglePause={handleTogglePause}
           onToggleArchive={handleToggleArchive}
           onResetTurns={handleResetTurns}
@@ -903,7 +1064,15 @@ export const App: React.FC = () => {
           onlyDecisions={onlyDecisions}
           searchQuery={searchQuery}
           searching={searching}
+          hasOlderMessages={hasOlderMessages}
+          loadingOlder={loadingOlder}
+          humanMentions={humanMentions}
+          unreadMentions={unreadMentions}
+          mentionReplayNonce={mentionReplayNonce}
           theme={theme}
+          onLoadOlderMessages={handleLoadOlderMessages}
+          onEnsureSeqLoaded={handleEnsureSeqLoaded}
+          onAckMentionSeq={handleAckMentionSeq}
           onReply={handleReply}
           onToggleDecision={handleToggleDecision}
           onAnswerQuestion={handleAnswerQuestion}
