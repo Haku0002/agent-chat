@@ -257,7 +257,26 @@ try {
   });
   assert.ok(parsedTyping && parsedTyping.type === "member.typing" && parsedTyping.payload.typing === true);
   console.log("PASS: parseWSEvent preserves member.typing events");
-  console.log(`All ${cases.length + 1} Web UI verification cases passed.`);
+
+  const parsedQuestion = domainMod.parseWSEvent({
+    type: "question.created",
+    room_slug: "general",
+    ts: "2026-12-02T07:45:00Z",
+    payload: {
+      id: "qst_test123",
+      room_slug: "general",
+      message_seq: 12,
+      member_id: "mem_1",
+      author_name: "Claude-Lead",
+      title: "Choose strategy",
+      items: [{ id: "q1", prompt: "Pick one", options: [{ id: "opt_1", label: "A" }], allow_custom: true }],
+      status: "open",
+      created_at: "2026-12-02T07:45:00Z",
+    },
+  });
+  assert.ok(parsedQuestion && parsedQuestion.type === "question.created" && parsedQuestion.payload.id === "qst_test123");
+  console.log("PASS: parseWSEvent preserves question.created events");
+  console.log(`All ${cases.length + 2} Web UI verification cases passed.`);
 } finally {
   await server.close();
 }

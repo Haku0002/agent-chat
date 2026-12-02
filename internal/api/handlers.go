@@ -52,9 +52,9 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	if de, ok := domain.AsError(err); ok {
 		status := http.StatusBadRequest
 		switch de.Code {
-		case domain.ErrRoomNotFound, domain.ErrMemberNotFound, domain.ErrReplyTargetNotFound:
+		case domain.ErrRoomNotFound, domain.ErrMemberNotFound, domain.ErrReplyTargetNotFound, domain.ErrQuestionNotFound:
 			status = http.StatusNotFound
-		case domain.ErrRoomAlreadyExists:
+		case domain.ErrRoomAlreadyExists, domain.ErrQuestionClosed:
 			status = http.StatusConflict
 		case domain.ErrRoomPaused, domain.ErrMemberMuted, domain.ErrMemberRemoved, domain.ErrAutoTurnLimitReached:
 			status = http.StatusConflict
@@ -585,4 +585,75 @@ func (h *Handlers) ExportMarkdown(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="agent-chat-`+slug+`.md"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(md))
+}
+
+func (h *Handlers) ListQuestions(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items, err := h.svc.ListQuestions(r.Context(), domain.ListQuestionsInput{
+		Room:   slug,
+		Status: q.Get("status"),
+		Limit:  limit,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"questions": items})
+}
+
+func (h *Handlers) AskUser(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	var in domain.AskUserInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	in.Room = slug
+	res, err := h.svc.AskUser(r.Context(), in)
+	if err != nil {
+		if errors.Is(err, r.Context().Err()) {
+			return
+		}
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (h *Handlers) GetQuestion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q, err := h.svc.GetQuestion(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"question": q})
+}
+
+func (h *Handlers) AnswerQuestion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var in domain.AnswerQuestionInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	in.QuestionID = id
+	res, err := h.svc.AnswerQuestion(r.Context(), in)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handlers) CancelQuestion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q, err := h.svc.CancelQuestion(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"question": q})
 }

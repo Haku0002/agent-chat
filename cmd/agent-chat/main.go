@@ -57,6 +57,8 @@ func main() {
 		err = runInvite(args)
 	case "send":
 		err = runSend(args)
+	case "ask":
+		err = runAsk(args)
 	case "wait":
 		err = runWait(args)
 	case "listen":
@@ -95,6 +97,7 @@ Usage:
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> [--content <text>] [--attach <path> ...] [flags]
+  agent-chat ask        --room <slug> --as <name> --question <text> --option <label[::desc]> ... [--wait] [--timeout 60] | --list
   agent-chat wait       --room <slug> --as <name> --after-seq <n> [--timeout 30] [--only-mentions] [--only-wake] [--until-wake] [--follow] [--format json|jsonl|text]
   agent-chat listen     [--room general] [--as CLI-Listener] [--role listener] [--after-seq -1] [--timeout 30] [--only-mentions] [--only-wake] [--format jsonl|text] [--mark-read]
   agent-chat read       --room <slug> [--member-id <id>] [--after-seq <n>] [--mark-read] [--limit 50]
@@ -524,6 +527,116 @@ func runSend(args []string) error {
 	}
 
 	res, err := c.PostMessage(ctx, *room, req)
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
+}
+
+func runAsk(args []string) error {
+	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
+	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
+	token := fs.String("token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
+	room := fs.String("room", domain.DefaultRoomSlug, "Room slug")
+	asName := fs.String("as", "CLI-Agent", "Display name")
+	memberID := fs.String("member-id", "", "Existing member_id (optional)")
+	title := fs.String("title", "", "Questionnaire headline (defaults to first question prompt)")
+	description := fs.String("description", "", "Optional context shown above questions")
+	questionPrompt := fs.String("question", "", "Single question prompt (for quick CLI usage)")
+	var rawOptions multiStringFlag
+	fs.Var(&rawOptions, "option", "Selectable option as 'Label' or 'Label::Description' (repeatable)")
+	multi := fs.Bool("multi", false, "Allow selecting multiple options")
+	noCustom := fs.Bool("no-custom", false, "Disable the custom free-text 'Other' box")
+	spec := fs.String("spec", "", "Multi-question JSON spec (inline JSON or @path/to/file.json)")
+	wait := fs.Bool("wait", false, "Wait up to --timeout seconds for the human to submit an answer")
+	timeoutSec := fs.Int("timeout", domain.DefaultAskTimeoutSec, "Wait timeout in seconds when --wait is set (5..300)")
+	listOnly := fs.Bool("list", false, "List questionnaires in the room instead of creating one")
+	statusFilter := fs.String("status", "open", "Status filter for --list: open|answered|cancelled|all")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	c := client.New(*hubURL, *token)
+	if *listOnly {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		items, err := c.ListQuestions(ctx, *room, *statusFilter, 50)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"questions": items})
+	}
+
+	var in domain.AskUserInput
+	if strings.TrimSpace(*spec) != "" {
+		raw := strings.TrimSpace(*spec)
+		if strings.HasPrefix(raw, "@") {
+			b, err := os.ReadFile(strings.TrimPrefix(raw, "@"))
+			if err != nil {
+				return fmt.Errorf("read --spec file: %w", err)
+			}
+			raw = string(b)
+		}
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			return fmt.Errorf("parse --spec JSON: %w", err)
+		}
+	}
+	if strings.TrimSpace(*questionPrompt) != "" {
+		opts := make([]domain.QuestionOption, 0, len(rawOptions))
+		for _, entry := range rawOptions {
+			label, desc, _ := strings.Cut(entry, "::")
+			opts = append(opts, domain.QuestionOption{
+				Label:       strings.TrimSpace(label),
+				Description: strings.TrimSpace(desc),
+			})
+		}
+		allowCustom := !*noCustom
+		in.Questions = append(in.Questions, domain.QuestionItemInput{
+			Prompt:      strings.TrimSpace(*questionPrompt),
+			Options:     opts,
+			MultiSelect: *multi,
+			AllowCustom: &allowCustom,
+		})
+	}
+	if len(in.Questions) == 0 {
+		return fmt.Errorf("provide --question (with --option) or --spec JSON")
+	}
+	if strings.TrimSpace(*title) != "" {
+		in.Title = strings.TrimSpace(*title)
+	}
+	if strings.TrimSpace(*description) != "" {
+		in.Description = strings.TrimSpace(*description)
+	}
+	in.Room = *room
+	in.Wait = *wait
+	in.TimeoutSec = *timeoutSec
+
+	reqTimeout := 20 * time.Second
+	if in.Wait {
+		reqTimeout = time.Duration(domain.ClampAskTimeout(in.TimeoutSec)+15) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+	defer cancel()
+
+	mid := strings.TrimSpace(*memberID)
+	if mid == "" {
+		cwd, _ := os.Getwd()
+		joined, err := c.JoinRoom(ctx, domain.JoinRoomInput{
+			Room:            *room,
+			AgentName:       *asName,
+			Role:            "cli",
+			ClientType:      "cli",
+			ConversationRef: "cli:" + domain.NormalizeAgentID(*asName),
+			Workspace:       cwd,
+		})
+		if err != nil {
+			return err
+		}
+		mid = joined.Member.MemberID
+	}
+	in.MemberID = mid
+
+	res, err := c.AskUser(ctx, *room, in)
 	if err != nil {
 		return err
 	}

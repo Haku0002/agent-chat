@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS messages (
     commit_sha       TEXT NOT NULL DEFAULT '',
     review_status    TEXT NOT NULL DEFAULT '',
     attachments_json TEXT NOT NULL DEFAULT '[]',
+    question_id      TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL,
     UNIQUE(room_slug, seq)
 );
@@ -107,6 +108,30 @@ CREATE TABLE IF NOT EXISTS attachments (
 
 CREATE INDEX IF NOT EXISTS idx_attachments_room
     ON attachments(room_slug, created_at);
+
+CREATE TABLE IF NOT EXISTS questions (
+    id           TEXT PRIMARY KEY,
+    room_slug    TEXT NOT NULL REFERENCES rooms(slug) ON DELETE CASCADE,
+    message_seq  INTEGER NOT NULL CHECK (message_seq > 0),
+    member_id    TEXT NOT NULL REFERENCES members(member_id),
+    author_name  TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    items_json   TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'answered', 'cancelled')),
+    answers_json TEXT NOT NULL DEFAULT '[]',
+    answer_note  TEXT NOT NULL DEFAULT '',
+    answered_by  TEXT NOT NULL DEFAULT '',
+    answer_seq   INTEGER NULL,
+    created_at   TEXT NOT NULL,
+    answered_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_questions_room_status
+    ON questions(room_slug, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_questions_room_seq
+    ON questions(room_slug, message_seq);
 `
 
 func tableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
@@ -153,6 +178,11 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 	if !existing["attachments_json"] {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
 			return fmt.Errorf("add attachments_json column: %w", err)
+		}
+	}
+	if !existing["question_id"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN question_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add question_id column: %w", err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_commit ON messages(commit_sha) WHERE commit_sha != ''`); err != nil {

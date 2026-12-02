@@ -22,6 +22,9 @@ type EventBroker struct {
 	waitMu  sync.RWMutex
 	waiters map[string]map[uint64]chan WaitSignal
 
+	qMu      sync.RWMutex
+	qWaiters map[string]map[uint64]chan struct{}
+
 	evMu      sync.RWMutex
 	observers map[uint64]chan domain.WSEvent
 }
@@ -29,6 +32,7 @@ type EventBroker struct {
 func NewEventBroker() *EventBroker {
 	return &EventBroker{
 		waiters:   make(map[string]map[uint64]chan WaitSignal),
+		qWaiters:  make(map[string]map[uint64]chan struct{}),
 		observers: make(map[uint64]chan domain.WSEvent),
 	}
 }
@@ -137,4 +141,51 @@ func (b *EventBroker) ActiveWaiterCount() int {
 		total += len(subs)
 	}
 	return total
+}
+
+func (b *EventBroker) SubscribeQuestion(questionID string) (uint64, <-chan struct{}) {
+	id := b.nextID.Add(1)
+	ch := make(chan struct{}, 4)
+
+	b.qMu.Lock()
+	if b.qWaiters[questionID] == nil {
+		b.qWaiters[questionID] = make(map[uint64]chan struct{})
+	}
+	b.qWaiters[questionID][id] = ch
+	b.qMu.Unlock()
+
+	return id, ch
+}
+
+func (b *EventBroker) UnsubscribeQuestion(questionID string, id uint64) {
+	b.qMu.Lock()
+	if subs := b.qWaiters[questionID]; subs != nil {
+		delete(subs, id)
+		if len(subs) == 0 {
+			delete(b.qWaiters, questionID)
+		}
+	}
+	b.qMu.Unlock()
+}
+
+// NotifyQuestion wakes all agents awaiting a specific interactive questionnaire.
+func (b *EventBroker) NotifyQuestion(questionID string) {
+	b.qMu.RLock()
+	subs := b.qWaiters[questionID]
+	if len(subs) == 0 {
+		b.qMu.RUnlock()
+		return
+	}
+	targets := make([]chan struct{}, 0, len(subs))
+	for _, ch := range subs {
+		targets = append(targets, ch)
+	}
+	b.qMu.RUnlock()
+
+	for _, ch := range targets {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }

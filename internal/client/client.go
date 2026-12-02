@@ -405,6 +405,35 @@ func (c *Client) InviteAgent(ctx context.Context, in domain.InviteAgentInput) (d
 	return res, nil
 }
 
+func (c *Client) AskUser(ctx context.Context, slug string, in domain.AskUserInput) (domain.AskUserResult, error) {
+	var res domain.AskUserResult
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(slug)+"/questions", in, &res); err != nil {
+		return domain.AskUserResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) ListQuestions(ctx context.Context, slug, status string, limit int) ([]domain.Question, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/api/v1/rooms/" + url.PathEscape(slug) + "/questions"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var res struct {
+		Questions []domain.Question `json:"questions"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Questions, nil
+}
+
 func (c *Client) ExportMarkdown(ctx context.Context, slug string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/rooms/"+url.PathEscape(slug)+"/export.md", nil)
 	if err != nil {

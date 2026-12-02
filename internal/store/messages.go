@@ -14,7 +14,7 @@ import (
 
 const messageSelectCols = `
 	id, room_slug, seq, member_id, author_name, author_is_human,
-	kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, attachments_json, created_at
+	kind, content, reply_to_seq, mentions_json, is_decision, commit_sha, review_status, attachments_json, question_id, created_at
 `
 
 func scanMessage(sc scanner) (domain.Message, error) {
@@ -44,6 +44,7 @@ func scanMessage(sc scanner) (domain.Message, error) {
 		&m.CommitSHA,
 		&reviewStatus,
 		&attachmentsJSON,
+		&m.QuestionID,
 		&createdAt,
 	)
 	if err != nil {
@@ -98,7 +99,11 @@ func (s *Store) ReadRecentMessages(ctx context.Context, slug string, limit int) 
 		}
 		msgs = append(msgs, m)
 	}
-	return msgs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateMessageQuestions(ctx, msgs)
+	return msgs, nil
 }
 
 func (s *Store) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (domain.ReadMessagesResult, error) {
@@ -155,6 +160,7 @@ func (s *Store) ReadMessages(ctx context.Context, in domain.ReadMessagesInput) (
 		hasMore = true
 		msgs = msgs[:limit]
 	}
+	s.hydrateMessageQuestions(ctx, msgs)
 
 	var lastReadSeq int64
 	if in.MarkRead && in.MemberID != "" {
@@ -266,6 +272,7 @@ func (s *Store) SearchMessages(ctx context.Context, in domain.SearchMessagesInpu
 		hasMore = true
 		msgs = msgs[:limit]
 	}
+	s.hydrateMessageQuestions(ctx, msgs)
 
 	return domain.SearchMessagesResult{
 		Messages: msgs,
@@ -306,7 +313,11 @@ func (s *Store) ReadMessagesForWaiter(ctx context.Context, member domain.Member,
 		}
 		out = append(out, m)
 	}
-	return out, room.State(), rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, domain.RoomState{}, err
+	}
+	s.hydrateMessageQuestions(ctx, out)
+	return out, room.State(), nil
 }
 
 // PostMessage atomically validates guardrails (pause, mute, max_auto_turns), checks optimistic
@@ -693,5 +704,14 @@ func (s *Store) SetMessageDecision(ctx context.Context, slug string, seq int64, 
 	}
 
 	row := s.reader.QueryRowContext(ctx, `SELECT `+messageSelectCols+` FROM messages WHERE room_slug = ? AND seq = ?`, norm, seq)
-	return scanMessage(row)
+	msg, err := scanMessage(row)
+	if err != nil {
+		return domain.Message{}, err
+	}
+	if msg.QuestionID != "" {
+		if q, qErr := s.GetQuestion(ctx, msg.QuestionID); qErr == nil {
+			msg.Question = &q
+		}
+	}
+	return msg, nil
 }

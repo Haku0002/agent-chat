@@ -3,6 +3,7 @@ import {
   ArrowDown,
   Check,
   CheckCircle2,
+  ClipboardList,
   Copy,
   CornerUpLeft,
   Download,
@@ -23,11 +24,13 @@ import {
   type Attachment,
   type Member,
   type Message,
+  type QuestionItemAnswer,
   type ThemeMode,
   formatBytes,
   getClientVisual,
 } from "../types/domain";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { QuestionCard } from "./QuestionCard";
 
 interface MessageListProps {
   roomSlug: string;
@@ -39,6 +42,12 @@ interface MessageListProps {
   theme: ThemeMode;
   onReply: (msg: Message) => void;
   onToggleDecision: (msg: Message) => Promise<void>;
+  onAnswerQuestion: (
+    questionId: string,
+    answers: QuestionItemAnswer[],
+    note: string,
+  ) => Promise<void>;
+  onCancelQuestion: (questionId: string) => Promise<void>;
   onFilterCommit: (sha: string) => void;
   onClearFilters: () => void;
   onOpenConnect: () => void;
@@ -171,6 +180,12 @@ interface MessageRowProps {
   theme: ThemeMode;
   onReply: (msg: Message) => void;
   onToggleDecision: (msg: Message) => Promise<void>;
+  onAnswerQuestion: (
+    questionId: string,
+    answers: QuestionItemAnswer[],
+    note: string,
+  ) => Promise<void>;
+  onCancelQuestion: (questionId: string) => Promise<void>;
   onFilterCommit: (sha: string) => void;
   onJumpToSeq: (seq: number) => void;
   onOpenLightbox: (att: Attachment) => void;
@@ -188,6 +203,8 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
   theme,
   onReply,
   onToggleDecision,
+  onAnswerQuestion,
+  onCancelQuestion,
   onFilterCommit,
   onJumpToSeq,
   onOpenLightbox,
@@ -293,7 +310,16 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
           </button>
         )}
 
-        {msg.content.trim().length > 0 && <MarkdownRenderer content={msg.content} theme={theme} />}
+        {msg.question ? (
+          <QuestionCard
+            question={msg.question}
+            onSubmitAnswer={onAnswerQuestion}
+            onCancelQuestion={onCancelQuestion}
+            onJumpToSeq={onJumpToSeq}
+          />
+        ) : (
+          msg.content.trim().length > 0 && <MarkdownRenderer content={msg.content} theme={theme} />
+        )}
 
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="msg-attachments">
@@ -417,6 +443,8 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
   theme,
   onReply,
   onToggleDecision,
+  onAnswerQuestion,
+  onCancelQuestion,
   onFilterCommit,
   onClearFilters,
   onOpenConnect,
@@ -464,6 +492,21 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
     if (!onlyDecisions) return messages;
     return messages.filter((m) => m.is_decision);
   }, [messages, onlyDecisions]);
+
+  const openQuestions = useMemo(() => {
+    const out: Array<{ seq: number; author: string; title: string; id: string }> = [];
+    for (const m of messages) {
+      if (m.question && m.question.status === "open") {
+        out.push({
+          seq: m.seq,
+          author: m.question.author_name || m.author_name,
+          title: m.question.title,
+          id: m.question.id,
+        });
+      }
+    }
+    return out;
+  }, [messages]);
 
   // Reset scroll to bottom when channel switches.
   useEffect(() => {
@@ -520,6 +563,30 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
 
   return (
     <div className="stream-wrap">
+      {openQuestions.length > 0 && (
+        <div className="q-banner" role="region" aria-label="Pending questionnaires">
+          <div className="q-banner-info">
+            <span className="q-pulse-dot" />
+            <ClipboardList size={14} style={{ flexShrink: 0, color: "var(--signal-idle)" }} />
+            <span className="q-banner-text">
+              <strong>{openQuestions.length} 个待回答问卷</strong>
+              {" · "}
+              {openQuestions[openQuestions.length - 1]?.author}：{openQuestions[openQuestions.length - 1]?.title}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn q-banner-btn"
+            onClick={() => {
+              const target = openQuestions[openQuestions.length - 1];
+              if (target) jumpToSeq(target.seq);
+            }}
+          >
+            <span>去回答</span>
+            <ArrowDown size={12} />
+          </button>
+        </div>
+      )}
       {isFiltered && (
         <div className="filter-bar">
           <span>
@@ -579,6 +646,8 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                 theme={theme}
                 onReply={onReply}
                 onToggleDecision={onToggleDecision}
+                onAnswerQuestion={onAnswerQuestion}
+                onCancelQuestion={onCancelQuestion}
                 onFilterCommit={onFilterCommit}
                 onJumpToSeq={jumpToSeq}
                 onOpenLightbox={setLightboxAtt}

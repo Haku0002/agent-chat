@@ -286,6 +286,69 @@ func AllTools() []ToolDefinition {
 				"additionalProperties": false,
 			},
 		},
+		{
+			Name:        "ask_user",
+			Description: "Post an interactive multiple-choice / custom-input questionnaire card directly inside the AgentChat room so the human can see and click answers in the Web UI. ALWAYS use this INSTEAD of your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) during group-chat work. Supports non-blocking (wait=false, recommended so you can continue offline work) or bounded wait (wait=true, timeout_sec 5..300, never deadlocks).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"room":        map[string]any{"type": "string", "description": "Room slug (e.g. 'general')."},
+					"member_id":   map[string]any{"type": "string", "description": "Your member_id from join_room."},
+					"title":       map[string]any{"type": "string", "description": "Concise questionnaire headline shown in the card and top attention banner."},
+					"description": map[string]any{"type": "string", "description": "Optional brief context shown above the questions."},
+					"questions": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    domain.MaxQuestionsPerCard,
+						"description": "1..8 question items.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":           map[string]any{"type": "string", "description": "Optional stable ID (defaults to q1, q2...)."},
+								"prompt":       map[string]any{"type": "string", "description": "Question text."},
+								"multi_select": map[string]any{"type": "boolean", "description": "Allow selecting multiple options (default false)."},
+								"allow_custom": map[string]any{"type": "boolean", "description": "Show a custom free-text 'Other' input (default true)."},
+								"options": map[string]any{
+									"type":     "array",
+									"maxItems": domain.MaxOptionsPerQuestion,
+									"items": map[string]any{
+										"type": "object",
+										"properties": map[string]any{
+											"id":          map[string]any{"type": "string"},
+											"label":       map[string]any{"type": "string", "description": "Concise option label. Prefix '(Recommended)' or set recommended=true to highlight."},
+											"description": map[string]any{"type": "string", "description": "Optional subtitle explaining trade-offs."},
+											"recommended": map[string]any{"type": "boolean"},
+										},
+										"required":             []string{"label"},
+										"additionalProperties": false,
+									},
+								},
+							},
+							"required":             []string{"prompt"},
+							"additionalProperties": false,
+						},
+					},
+					"wait":        map[string]any{"type": "boolean", "description": "If true, wait up to timeout_sec for the human to submit (default false so you can keep working without blocking)."},
+					"timeout_sec": map[string]any{"type": "integer", "minimum": domain.MinAskTimeoutSec, "maximum": domain.MaxAskTimeoutSec, "description": "Bounded wait timeout in seconds when wait=true (default 60)."},
+				},
+				"required":             []string{"room", "member_id", "questions"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_questions",
+			Description: "List open, answered, or cancelled interactive questionnaires in a room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"room":   map[string]any{"type": "string"},
+					"status": map[string]any{"type": "string", "enum": []string{"open", "answered", "cancelled", "all"}, "description": "Filter by status (default 'open')."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": domain.MaxReadLimit},
+				},
+				"required":             []string{"room"},
+				"additionalProperties": false,
+			},
+		},
 	}
 }
 
@@ -727,6 +790,39 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			return wrapDomainErr(err), nil
 		}
 		return toolJSONResult(map[string]any{"message": msg}, false), nil
+
+	case "ask_user":
+		var p domain.AskUserInput
+		if err := decodeStrict(args, &p); err != nil {
+			return wrapDomainErr(err), nil
+		}
+		if sessionID != "" && p.MemberID != "" {
+			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+		}
+		res, err := s.svc.AskUser(ctx, p)
+		if err != nil {
+			return wrapDomainErr(err), nil
+		}
+		return toolJSONResult(res, false), nil
+
+	case "list_questions":
+		var p struct {
+			Room   string `json:"room"`
+			Status string `json:"status"`
+			Limit  int    `json:"limit"`
+		}
+		if err := decodeStrict(args, &p); err != nil {
+			return wrapDomainErr(err), nil
+		}
+		items, err := s.svc.ListQuestions(ctx, domain.ListQuestionsInput{
+			Room:   p.Room,
+			Status: p.Status,
+			Limit:  p.Limit,
+		})
+		if err != nil {
+			return wrapDomainErr(err), nil
+		}
+		return toolJSONResult(map[string]any{"questions": items}, false), nil
 
 	default:
 		return CallToolResult{}, &JSONRPCError{

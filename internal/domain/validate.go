@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/rand"
 	"encoding/base32"
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -597,4 +598,262 @@ func NewID(prefix string) string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + idEncoding.EncodeToString(b[:])
+}
+
+func ClampAskTimeout(sec int) int {
+	if sec <= 0 {
+		return DefaultAskTimeoutSec
+	}
+	if sec < MinAskTimeoutSec {
+		return MinAskTimeoutSec
+	}
+	if sec > MaxAskTimeoutSec {
+		return MaxAskTimeoutSec
+	}
+	return sec
+}
+
+func stripRecommendedPrefix(label string) (string, bool) {
+	trimmed := strings.TrimSpace(label)
+	low := strings.ToLower(trimmed)
+	for _, prefix := range []string{"(recommended)", "[recommended]", "(推荐)", "（推荐）", "[推荐]"} {
+		if strings.HasPrefix(low, prefix) {
+			rest := strings.TrimSpace(trimmed[len(prefix):])
+			if rest != "" {
+				return rest, true
+			}
+		}
+	}
+	return trimmed, false
+}
+
+// ValidateQuestionSpec validates and normalizes an interactive questionnaire payload.
+func ValidateQuestionSpec(title, description string, rawItems []QuestionItemInput) (string, string, []QuestionItem, error) {
+	t := strings.TrimSpace(title)
+	desc := strings.TrimSpace(description)
+	if utf8.RuneCountInString(desc) > 2000 {
+		return "", "", nil, NewError(ErrInvalidArgument, "question description too long", "Keep description under 2000 characters.")
+	}
+	if len(rawItems) == 0 {
+		return "", "", nil, NewError(ErrInvalidArgument, "questions must contain at least 1 item", "Provide 1..8 question items with options.")
+	}
+	if len(rawItems) > MaxQuestionsPerCard {
+		return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("too many questions (max %d per card)", MaxQuestionsPerCard), "")
+	}
+
+	items := make([]QuestionItem, 0, len(rawItems))
+	seenQIDs := make(map[string]struct{}, len(rawItems))
+	for i, raw := range rawItems {
+		prompt := strings.TrimSpace(raw.Prompt)
+		if prompt == "" {
+			return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d prompt cannot be empty", i+1), "")
+		}
+		if utf8.RuneCountInString(prompt) > 500 {
+			return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d prompt too long (max 500 chars)", i+1), "")
+		}
+
+		qid := strings.TrimSpace(raw.ID)
+		if qid == "" {
+			qid = fmt.Sprintf("q%d", i+1)
+		}
+		if _, dup := seenQIDs[qid]; dup {
+			qid = fmt.Sprintf("q%d", i+1)
+		}
+		seenQIDs[qid] = struct{}{}
+
+		allowCustom := true
+		if raw.AllowCustom != nil {
+			allowCustom = *raw.AllowCustom
+		}
+
+		if len(raw.Options) == 0 && !allowCustom {
+			return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d must have options or allow_custom=true", i+1), "")
+		}
+		if len(raw.Options) > MaxOptionsPerQuestion {
+			return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d has too many options (max %d)", i+1, MaxOptionsPerQuestion), "")
+		}
+
+		opts := make([]QuestionOption, 0, len(raw.Options))
+		seenOptIDs := make(map[string]struct{}, len(raw.Options))
+		for j, opt := range raw.Options {
+			cleanLabel, inferredRec := stripRecommendedPrefix(opt.Label)
+			if cleanLabel == "" {
+				return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d option #%d label cannot be empty", i+1, j+1), "")
+			}
+			if utf8.RuneCountInString(cleanLabel) > 200 {
+				return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d option #%d label too long (max 200 chars)", i+1, j+1), "")
+			}
+			optDesc := strings.TrimSpace(opt.Description)
+			if utf8.RuneCountInString(optDesc) > 400 {
+				return "", "", nil, NewError(ErrInvalidArgument, fmt.Sprintf("question #%d option #%d description too long (max 400 chars)", i+1, j+1), "")
+			}
+			oid := strings.TrimSpace(opt.ID)
+			if oid == "" {
+				oid = fmt.Sprintf("opt_%d", j+1)
+			}
+			if _, dup := seenOptIDs[oid]; dup {
+				oid = fmt.Sprintf("opt_%d", j+1)
+			}
+			seenOptIDs[oid] = struct{}{}
+			opts = append(opts, QuestionOption{
+				ID:          oid,
+				Label:       cleanLabel,
+				Description: optDesc,
+				Recommended: opt.Recommended || inferredRec,
+			})
+		}
+
+		items = append(items, QuestionItem{
+			ID:          qid,
+			Prompt:      prompt,
+			Options:     opts,
+			MultiSelect: raw.MultiSelect,
+			AllowCustom: allowCustom,
+		})
+	}
+
+	if t == "" {
+		t = items[0].Prompt
+	}
+	if utf8.RuneCountInString(t) > 160 {
+		runes := []rune(t)
+		t = string(runes[:160])
+	}
+	return t, desc, items, nil
+}
+
+// ValidateQuestionAnswers checks and normalizes answers submitted against a Question's items.
+func ValidateQuestionAnswers(items []QuestionItem, rawAnswers []QuestionItemAnswer, rawNote string) ([]QuestionItemAnswer, string, error) {
+	note := strings.TrimSpace(rawNote)
+	if utf8.RuneCountInString(note) > 2000 {
+		return nil, "", NewError(ErrInvalidArgument, "answer note too long (max 2000 chars)", "")
+	}
+	byQID := make(map[string]QuestionItemAnswer, len(rawAnswers))
+	for _, a := range rawAnswers {
+		qid := strings.TrimSpace(a.QuestionID)
+		if qid != "" {
+			byQID[qid] = a
+		}
+	}
+
+	out := make([]QuestionItemAnswer, 0, len(items))
+	for _, item := range items {
+		submitted := byQID[item.ID]
+		optByID := make(map[string]QuestionOption, len(item.Options))
+		for _, opt := range item.Options {
+			optByID[opt.ID] = opt
+		}
+
+		seenSel := make(map[string]struct{}, len(submitted.SelectedOptionIDs))
+		selIDs := make([]string, 0, len(submitted.SelectedOptionIDs))
+		selLabels := make([]string, 0, len(submitted.SelectedOptionIDs))
+		for _, id := range submitted.SelectedOptionIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			opt, ok := optByID[id]
+			if !ok {
+				return nil, "", NewError(ErrInvalidArgument, fmt.Sprintf("unknown option_id %q for question %q", id, item.ID), "")
+			}
+			if _, dup := seenSel[id]; dup {
+				continue
+			}
+			seenSel[id] = struct{}{}
+			selIDs = append(selIDs, id)
+			selLabels = append(selLabels, opt.Label)
+		}
+		if !item.MultiSelect && len(selIDs) > 1 {
+			return nil, "", NewError(ErrInvalidArgument, fmt.Sprintf("question %q only allows a single option", item.ID), "")
+		}
+
+		customText := strings.TrimSpace(submitted.CustomText)
+		if customText != "" && !item.AllowCustom {
+			return nil, "", NewError(ErrInvalidArgument, fmt.Sprintf("question %q does not allow custom free-text answers", item.ID), "")
+		}
+		if utf8.RuneCountInString(customText) > 2000 {
+			return nil, "", NewError(ErrInvalidArgument, fmt.Sprintf("custom answer for question %q too long (max 2000 chars)", item.ID), "")
+		}
+		if len(selIDs) == 0 && customText == "" {
+			return nil, "", NewError(ErrInvalidArgument, fmt.Sprintf("please answer question: %s", item.Prompt), "")
+		}
+
+		out = append(out, QuestionItemAnswer{
+			QuestionID:        item.ID,
+			SelectedOptionIDs: selIDs,
+			SelectedLabels:    selLabels,
+			CustomText:        customText,
+		})
+	}
+	return out, note, nil
+}
+
+// FormatQuestionMarkdown produces a clean plain-Markdown representation of a questionnaire
+// so CLI readers, Markdown exports, and agents without card UI still see the full prompt.
+func FormatQuestionMarkdown(humanMention, title, description string, items []QuestionItem) string {
+	var b strings.Builder
+	if strings.TrimSpace(humanMention) != "" {
+		b.WriteString("@")
+		b.WriteString(strings.TrimSpace(humanMention))
+		b.WriteString(" ")
+	}
+	b.WriteString("**[问卷] ")
+	b.WriteString(title)
+	b.WriteString("**")
+	if description != "" {
+		b.WriteString("\n")
+		b.WriteString(description)
+	}
+	for i, item := range items {
+		b.WriteString(fmt.Sprintf("\n\n%d. %s", i+1, item.Prompt))
+		if item.MultiSelect {
+			b.WriteString(" *(多选)*")
+		}
+		for _, opt := range item.Options {
+			b.WriteString("\n   - ")
+			b.WriteString(opt.Label)
+			if opt.Recommended {
+				b.WriteString(" *(推荐)*")
+			}
+			if opt.Description != "" {
+				b.WriteString(" — ")
+				b.WriteString(opt.Description)
+			}
+		}
+	}
+	return b.String()
+}
+
+// FormatQuestionAnswerMarkdown produces a crisp summary reply posted back to the channel
+// when the human submits their questionnaire response.
+func FormatQuestionAnswerMarkdown(askerName, title string, items []QuestionItem, answers []QuestionItemAnswer, note string) string {
+	byQID := make(map[string]QuestionItemAnswer, len(answers))
+	for _, a := range answers {
+		byQID[a.QuestionID] = a
+	}
+	var b strings.Builder
+	if strings.TrimSpace(askerName) != "" {
+		b.WriteString("@")
+		b.WriteString(strings.TrimSpace(askerName))
+		b.WriteString(" ")
+	}
+	b.WriteString("**[问卷回复] ")
+	b.WriteString(title)
+	b.WriteString("**")
+	for i, item := range items {
+		ans := byQID[item.ID]
+		parts := make([]string, 0, len(ans.SelectedLabels)+1)
+		for _, lbl := range ans.SelectedLabels {
+			parts = append(parts, "**"+lbl+"**")
+		}
+		if ans.CustomText != "" {
+			parts = append(parts, "自定义："+ans.CustomText)
+		}
+		b.WriteString(fmt.Sprintf("\n%d. %s -> %s", i+1, item.Prompt, strings.Join(parts, "；")))
+	}
+	if note != "" {
+		b.WriteString("\n\n补充说明：")
+		b.WriteString(note)
+	}
+	return b.String()
 }

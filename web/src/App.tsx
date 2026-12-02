@@ -13,6 +13,7 @@ import type {
   Member,
   Message,
   PostableKind,
+  QuestionItemAnswer,
   Room,
   ServerMeta,
   ThemeMode,
@@ -305,6 +306,27 @@ export const App: React.FC = () => {
             setMessages((prev) => upsertMessage(prev, ev.payload));
           }
           break;
+        case "question.created":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.seq === ev.payload.message_seq ? { ...m, question: ev.payload, question_id: ev.payload.id } : m,
+              ),
+            );
+          }
+          notify(`新问卷（#${ev.room_slug}）· ${ev.payload.author_name}：${ev.payload.title}`);
+          break;
+        case "question.updated":
+          if (ev.room_slug === activeSlugRef.current) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.seq === ev.payload.message_seq || m.question_id === ev.payload.id
+                  ? { ...m, question: ev.payload, question_id: ev.payload.id }
+                  : m,
+              ),
+            );
+          }
+          break;
       }
     };
 
@@ -324,7 +346,7 @@ export const App: React.FC = () => {
         window.clearTimeout(markReadTimerRef.current);
       }
     };
-  }, [bootstrap, loadRoomData, scheduleMarkHumanRead]);
+  }, [bootstrap, loadRoomData, notify, scheduleMarkHumanRead]);
 
   useEffect(() => {
     setTypingMap({});
@@ -489,6 +511,62 @@ export const App: React.FC = () => {
   const decisionCount = useMemo(
     () => messages.filter((m) => m.is_decision).length,
     [messages],
+  );
+
+  // Surface unanswered questionnaires in the browser tab title so the user never misses one.
+  const totalOpenQuestions = useMemo(
+    () => rooms.reduce((sum, r) => sum + (r.archived ? 0 : (r.open_question_count ?? 0)), 0),
+    [rooms],
+  );
+  useEffect(() => {
+    document.title =
+      totalOpenQuestions > 0
+        ? `(?${totalOpenQuestions}) AgentChat — Multi-Agent Live War Room`
+        : "AgentChat — Multi-Agent Live War Room";
+  }, [totalOpenQuestions]);
+
+  const handleAnswerQuestion = useCallback(
+    async (questionId: string, answers: QuestionItemAnswer[], note: string) => {
+      try {
+        const res = await api.answerQuestion(questionId, {
+          author_name: humanNickname,
+          answers,
+          note: note || undefined,
+        });
+        setMessages((prev) => {
+          const withUpdatedQ = prev.map((m) =>
+            m.question_id === questionId || m.seq === res.question.message_seq
+              ? { ...m, question: res.question, question_id: res.question.id }
+              : m,
+          );
+          return upsertMessage(withUpdatedQ, res.reply_message);
+        });
+        notify("问卷已提交并自动通知提问代理");
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "提交问卷失败");
+        throw err;
+      }
+    },
+    [humanNickname, notify],
+  );
+
+  const handleCancelQuestion = useCallback(
+    async (questionId: string) => {
+      try {
+        const q = await api.cancelQuestion(questionId);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.question_id === questionId || m.seq === q.message_seq
+              ? { ...m, question: q, question_id: q.id }
+              : m,
+          ),
+        );
+        notify("已忽略该问卷");
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "操作失败");
+      }
+    },
+    [notify],
   );
 
   const handleUpdateNickname = useCallback(
@@ -828,6 +906,8 @@ export const App: React.FC = () => {
           theme={theme}
           onReply={handleReply}
           onToggleDecision={handleToggleDecision}
+          onAnswerQuestion={handleAnswerQuestion}
+          onCancelQuestion={handleCancelQuestion}
           onFilterCommit={handleFilterCommit}
           onClearFilters={handleClearFilters}
           onOpenConnect={openConnect}

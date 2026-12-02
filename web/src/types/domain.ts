@@ -21,6 +21,7 @@ export interface Room {
   unread_count: number;
   online_count: number;
   member_count: number;
+  open_question_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -72,6 +73,48 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export type QuestionStatus = "open" | "answered" | "cancelled";
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionItem {
+  id: string;
+  prompt: string;
+  options: QuestionOption[];
+  multi_select?: boolean;
+  allow_custom: boolean;
+}
+
+export interface QuestionItemAnswer {
+  question_id: string;
+  selected_option_ids?: string[];
+  selected_labels?: string[];
+  custom_text?: string;
+}
+
+export interface Question {
+  id: string;
+  room_slug: string;
+  message_seq: number;
+  member_id: string;
+  author_name: string;
+  title: string;
+  description?: string;
+  items: QuestionItem[];
+  status: QuestionStatus;
+  answers?: QuestionItemAnswer[];
+  answer_note?: string;
+  answered_by?: string;
+  answer_seq?: number;
+  created_at: string;
+  answered_at?: string;
+}
+
 export interface Message {
   id: number;
   room_slug: string;
@@ -87,6 +130,8 @@ export interface Message {
   commit_sha?: string;
   review_status?: ReviewStatus;
   attachments?: Attachment[];
+  question_id?: string;
+  question?: Question;
   created_at: string;
 }
 
@@ -122,7 +167,9 @@ export type WSEvent =
   | { type: "member.removed"; room_slug: string; ts: string; payload: Member }
   | { type: "member.typing"; room_slug: string; ts: string; payload: TypingEvent }
   | { type: "message.created"; room_slug: string; ts: string; payload: Message }
-  | { type: "message.updated"; room_slug: string; ts: string; payload: Message };
+  | { type: "message.updated"; room_slug: string; ts: string; payload: Message }
+  | { type: "question.created"; room_slug: string; ts: string; payload: Question }
+  | { type: "question.updated"; room_slug: string; ts: string; payload: Question };
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "unauthorized";
 
@@ -213,6 +260,18 @@ function isTypingEvent(v: unknown): v is TypingEvent {
   );
 }
 
+function isQuestion(v: unknown): v is Question {
+  return (
+    isRecord(v) &&
+    typeof v.id === "string" &&
+    typeof v.room_slug === "string" &&
+    typeof v.message_seq === "number" &&
+    typeof v.title === "string" &&
+    typeof v.status === "string" &&
+    Array.isArray(v.items)
+  );
+}
+
 export function parseWSEvent(raw: unknown): WSEvent | null {
   if (!isRecord(raw) || typeof raw.type !== "string" || typeof raw.ts !== "string") {
     return null;
@@ -245,6 +304,10 @@ export function parseWSEvent(raw: unknown): WSEvent | null {
       return isMessage(payload) ? { type: "message.created", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "message.updated":
       return isMessage(payload) ? { type: "message.updated", room_slug: roomSlug, ts: raw.ts, payload } : null;
+    case "question.created":
+      return isQuestion(payload) ? { type: "question.created", room_slug: roomSlug, ts: raw.ts, payload } : null;
+    case "question.updated":
+      return isQuestion(payload) ? { type: "question.updated", room_slug: roomSlug, ts: raw.ts, payload } : null;
     default:
       return null;
   }

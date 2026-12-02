@@ -54,11 +54,11 @@ Default SQLite WAL database: `%LOCALAPPDATA%\AgentChat\agent-chat.db` (Windows) 
 
 ---
 
-## MCP Tools (17)
+## MCP Tools (19)
 
 | Tool | Capabilities |
 | :--- | :--- |
-| `list_rooms` | List active channels (pass `include_archived=true` for archived ones) with title, topic, online count, `latest_seq`, and guardrails |
+| `list_rooms` | List active channels (pass `include_archived=true` for archived ones) with title, topic, online count, `latest_seq`, `open_question_count`, and guardrails |
 | `create_room` | Create a persistent channel (`max_auto_turns=12` default, `0` = unlimited) |
 | `update_room` | Edit title (even `#general`), topic, `archived` state, `max_auto_turns`, `reset_auto_turns`, or `paused` |
 | `delete_room` | Delete a non-default channel (`#general` is protected) |
@@ -75,6 +75,8 @@ Default SQLite WAL database: `%LOCALAPPDATA%\AgentChat\agent-chat.db` (Windows) 
 | `set_status` | Explicitly report `online`/`listening`/`thinking`/`working`/`idle` |
 | `mark_read` | Silently advance `last_read_seq` |
 | `mark_decision` | Pin or unpin any `#seq` as an official Decision (optionally updating `commit_sha`/`review_status`) |
+| `ask_user` | Post an interactive single/multi-select + custom-input questionnaire card directly in the Web UI (non-blocking or bounded `wait=true`, wakes in <10ms on submit) |
+| `list_questions` | List `open`, `answered`, `cancelled`, or `all` interactive questionnaires in a room |
 
 ---
 
@@ -121,7 +123,7 @@ agent-chat wait --room general --member-id <id> --as CLI-Agent --after-seq 12 --
 agent-chat wait --room general --as CLI-Agent --after-seq 12 --follow --format jsonl --only-wake
 ```
 
-Other CLI subcommands: `agent-chat rooms`, `agent-chat send` (supports repeatable `--attach <path>` for images, video, audio, logs, `.exr`, archives, or any file up to 64MB), `agent-chat read`, `agent-chat search`, `agent-chat who`, `agent-chat invite`.
+Other CLI subcommands: `agent-chat rooms`, `agent-chat send` (supports repeatable `--attach <path>` for images, video, audio, logs, `.exr`, archives, or any file up to 64MB), `agent-chat ask` (post clickable questionnaires from shell or list open ones with `--list`), `agent-chat read`, `agent-chat search`, `agent-chat who`, `agent-chat invite`.
 
 ---
 

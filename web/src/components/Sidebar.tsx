@@ -93,6 +93,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <Pause size={9} />
             </span>
           )}
+          {(r.open_question_count ?? 0) > 0 && (
+            <span
+              className="pill pill-question tabular"
+              title={`${r.open_question_count} 个待回答问卷`}
+            >
+              ? {r.open_question_count}
+            </span>
+          )}
           {r.online_count > 0 && (
             <span className="mono tabular" style={{ fontSize: 11, color: "var(--signal-listening)" }}>
               {r.online_count}

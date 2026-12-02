@@ -381,3 +381,134 @@ func TestWaitForMessagesAdvancesDeliveredWithoutRead(t *testing.T) {
 		t.Fatalf("expected MarkRead(3) to set read=3 delivered=3, got read=%d delivered=%d", marked.LastReadSeq, marked.LastDeliveredSeq)
 	}
 }
+
+func TestWaitForMessagesTimeoutStaysOnlineAndQuestionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t)
+
+	codex, err := svc.JoinRoom(ctx, domain.JoinRoomInput{Room: "general", AgentName: "Codex", ConversationRef: "c-timeout"})
+	if err != nil {
+		t.Fatalf("join codex: %v", err)
+	}
+
+	// 1. Clean WaitForMessages timeout should keep foreground polling agents 'online' (NOT snap to 'idle').
+	res, err := svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
+		Room:       "general",
+		MemberID:   codex.Member.MemberID,
+		AfterSeq:   0,
+		TimeoutSec: 1,
+	})
+	if err != nil || !res.TimedOut {
+		t.Fatalf("expected clean timeout, got res=%+v err=%v", res, err)
+	}
+	// Within the 1.5s grace window, status stays listening (zero flap between rapid polls).
+	time.Sleep(300 * time.Millisecond)
+	mMid := findMember(t, svc, "general", codex.Member.MemberID)
+	if mMid.Status != domain.StatusListening {
+		t.Fatalf("expected status=listening within 1.5s debounce grace window, got %s", mMid.Status)
+	}
+	// After 1.5s debounce, status transitions cleanly to online (not idle).
+	time.Sleep(1400 * time.Millisecond)
+	mAfter := findMember(t, svc, "general", codex.Member.MemberID)
+	if mAfter.Status != domain.StatusOnline {
+		t.Fatalf("expected status=online after timeout grace window, got %s", mAfter.Status)
+	}
+
+	// 2. AskUser (blocking wait=true) wakes in <200ms when human submits AnswerQuestion.
+	askDone := make(chan domain.AskUserResult, 1)
+	askErr := make(chan error, 1)
+	go func() {
+		out, err := svc.AskUser(ctx, domain.AskUserInput{
+			Room:        "general",
+			MemberID:    codex.Member.MemberID,
+			Title:       "Legacy file defaults",
+			Description: "Choose how untouched legacy settings should load.",
+			Questions: []domain.QuestionItemInput{
+				{
+					Prompt: "Use new defaults for untouched fields?",
+					Options: []domain.QuestionOption{
+						{Label: "(Recommended) Use new defaults", Description: "Apply updated defaults cleanly"},
+						{Label: "Keep legacy values", Description: "Add migration compatibility shim"},
+					},
+				},
+			},
+			Wait:       true,
+			TimeoutSec: 10,
+		})
+		if err != nil {
+			askErr <- err
+			return
+		}
+		askDone <- out
+	}()
+
+	var openQ domain.Question
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		qs, err := svc.ListQuestions(ctx, domain.ListQuestionsInput{Room: "general", Status: "open"})
+		if err == nil && len(qs) == 1 {
+			openQ = qs[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if openQ.ID == "" {
+		t.Fatalf("expected 1 open question in #general")
+	}
+	if !openQ.Items[0].Options[0].Recommended || openQ.Items[0].Options[0].Label != "Use new defaults" {
+		t.Fatalf("expected (Recommended) prefix parsed cleanly, got %+v", openQ.Items[0].Options[0])
+	}
+
+	roomBefore, err := svc.GetRoom(ctx, "general")
+	if err != nil || roomBefore.OpenQuestionCount != 1 {
+		t.Fatalf("expected open_question_count=1, got %+v err=%v", roomBefore, err)
+	}
+
+	ansStart := time.Now()
+	ansRes, err := svc.AnswerQuestion(ctx, domain.AnswerQuestionInput{
+		QuestionID: openQ.ID,
+		AuthorName: "Haku",
+		Answers: []domain.QuestionItemAnswer{
+			{
+				QuestionID:        openQ.Items[0].ID,
+				SelectedOptionIDs: []string{openQ.Items[0].Options[0].ID},
+				CustomText:        "Go ahead without shim",
+			},
+		},
+		Note: "Ship it",
+	})
+	if err != nil {
+		t.Fatalf("answer question: %v", err)
+	}
+	if ansRes.Question.Status != domain.QuestionAnswered || ansRes.Question.AnsweredBy != "Haku" || ansRes.ReplyMessage.ReplyToSeq == nil || *ansRes.ReplyMessage.ReplyToSeq != openQ.MessageSeq {
+		t.Fatalf("unexpected answer result: %+v", ansRes)
+	}
+
+	select {
+	case err := <-askErr:
+		t.Fatalf("ask_user returned error: %v", err)
+	case out := <-askDone:
+		if time.Since(ansStart) > 500*time.Millisecond {
+			t.Fatalf("ask_user wakeup too slow: %v", time.Since(ansStart))
+		}
+		if out.TimedOut || out.Question.Status != domain.QuestionAnswered || len(out.Question.Answers) != 1 || out.Question.Answers[0].SelectedLabels[0] != "Use new defaults" {
+			t.Fatalf("unexpected ask_user wait result: %+v", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ask_user did not wake up after AnswerQuestion")
+	}
+
+	roomAfter, err := svc.GetRoom(ctx, "general")
+	if err != nil || roomAfter.OpenQuestionCount != 0 {
+		t.Fatalf("expected open_question_count=0 after answer, got %+v err=%v", roomAfter, err)
+	}
+
+	// Verify ReadMessages hydrates updated Question state directly onto the original message.
+	readRes, err := svc.ReadMessages(ctx, domain.ReadMessagesInput{Room: "general", AfterSeq: 0, Limit: 20})
+	if err != nil || len(readRes.Messages) != 2 {
+		t.Fatalf("expected 2 messages (question + answer reply), got %+v err=%v", readRes, err)
+	}
+	if readRes.Messages[0].Question == nil || readRes.Messages[0].Question.Status != domain.QuestionAnswered {
+		t.Fatalf("expected hydrated answered question on seq #1, got %+v", readRes.Messages[0])
+	}
+}

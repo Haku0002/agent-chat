@@ -4,6 +4,8 @@ import {
   type Member,
   type Message,
   type PostableKind,
+  type Question,
+  type QuestionItemAnswer,
   type Room,
   type ServerMeta,
   type WSEvent,
@@ -318,6 +320,36 @@ export const api = {
       },
     );
     return res.message;
+  },
+
+  async listQuestions(slug: string, status = "open"): Promise<Question[]> {
+    const q = new URLSearchParams({ status });
+    const res = await request<{ questions: Question[] }>(
+      `/api/v1/rooms/${encodeURIComponent(slug)}/questions?${q.toString()}`,
+    );
+    return res.questions;
+  },
+
+  async answerQuestion(
+    questionId: string,
+    input: {
+      author_name?: string;
+      answers: QuestionItemAnswer[];
+      note?: string;
+    },
+  ): Promise<{ question: Question; reply_message: Message }> {
+    return request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  async cancelQuestion(questionId: string): Promise<Question> {
+    const res = await request<{ question: Question }>(
+      `/api/v1/questions/${encodeURIComponent(questionId)}/cancel`,
+      { method: "POST" },
+    );
+    return res.question;
   },
 
   async exportMarkdown(slug: string): Promise<string> {

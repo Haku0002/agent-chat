@@ -19,6 +19,8 @@ const (
 	ErrMemberMuted          ErrorCode = "MEMBER_MUTED"
 	ErrAutoTurnLimitReached ErrorCode = "AUTO_TURN_LIMIT_REACHED"
 	ErrReplyTargetNotFound  ErrorCode = "REPLY_TARGET_NOT_FOUND"
+	ErrQuestionNotFound     ErrorCode = "QUESTION_NOT_FOUND"
+	ErrQuestionClosed       ErrorCode = "QUESTION_CLOSED"
 	ErrInternal             ErrorCode = "INTERNAL_ERROR"
 )
 
@@ -150,12 +152,13 @@ type Room struct {
 	MaxAutoTurns     int       `json:"max_auto_turns"`
 	AutoTurnsUsed    int       `json:"auto_turns_used"`
 	LatestSeq        int64     `json:"latest_seq"`
-	HumanLastReadSeq int64     `json:"human_last_read_seq"`
-	UnreadCount      int64     `json:"unread_count"`
-	OnlineCount      int       `json:"online_count"`
-	MemberCount      int       `json:"member_count"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	HumanLastReadSeq  int64     `json:"human_last_read_seq"`
+	UnreadCount       int64     `json:"unread_count"`
+	OnlineCount       int       `json:"online_count"`
+	MemberCount       int       `json:"member_count"`
+	OpenQuestionCount int       `json:"open_question_count"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // RoomState is a compact guardrail & sequence snapshot returned alongside tool calls.
@@ -213,6 +216,77 @@ type Attachment struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// QuestionStatus represents the lifecycle of an in-chat interactive questionnaire.
+type QuestionStatus string
+
+const (
+	QuestionOpen      QuestionStatus = "open"
+	QuestionAnswered  QuestionStatus = "answered"
+	QuestionCancelled QuestionStatus = "cancelled"
+)
+
+func (s QuestionStatus) Valid() bool {
+	switch s {
+	case QuestionOpen, QuestionAnswered, QuestionCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// QuestionOption is a single selectable choice inside a QuestionItem.
+type QuestionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+// QuestionItem is one single-select or multi-select prompt inside a Questionnaire card.
+type QuestionItem struct {
+	ID          string           `json:"id"`
+	Prompt      string           `json:"prompt"`
+	Options     []QuestionOption `json:"options"`
+	MultiSelect bool             `json:"multi_select,omitempty"`
+	AllowCustom bool             `json:"allow_custom"`
+}
+
+// QuestionItemInput allows callers to omit allow_custom (defaulting to true).
+type QuestionItemInput struct {
+	ID          string           `json:"id,omitempty"`
+	Prompt      string           `json:"prompt"`
+	Options     []QuestionOption `json:"options"`
+	MultiSelect bool             `json:"multi_select,omitempty"`
+	AllowCustom *bool            `json:"allow_custom,omitempty"`
+}
+
+// QuestionItemAnswer stores the human's selections and/or custom text for a single QuestionItem.
+type QuestionItemAnswer struct {
+	QuestionID        string   `json:"question_id"`
+	SelectedOptionIDs []string `json:"selected_option_ids,omitempty"`
+	SelectedLabels    []string `json:"selected_labels,omitempty"`
+	CustomText        string   `json:"custom_text,omitempty"`
+}
+
+// Question is a persistent interactive questionnaire card linked to a room message.
+type Question struct {
+	ID          string               `json:"id"`
+	RoomSlug    string               `json:"room_slug"`
+	MessageSeq  int64                `json:"message_seq"`
+	MemberID    string               `json:"member_id"`
+	AuthorName  string               `json:"author_name"`
+	Title       string               `json:"title"`
+	Description string               `json:"description,omitempty"`
+	Items       []QuestionItem       `json:"items"`
+	Status      QuestionStatus       `json:"status"`
+	Answers     []QuestionItemAnswer `json:"answers,omitempty"`
+	AnswerNote  string               `json:"answer_note,omitempty"`
+	AnsweredBy  string               `json:"answered_by,omitempty"`
+	AnswerSeq   *int64               `json:"answer_seq,omitempty"`
+	CreatedAt   time.Time            `json:"created_at"`
+	AnsweredAt  *time.Time           `json:"answered_at,omitempty"`
+}
+
 // Message is an immutable, strictly sequenced room message.
 type Message struct {
 	ID            int64        `json:"id"`
@@ -229,6 +303,8 @@ type Message struct {
 	CommitSHA     string       `json:"commit_sha,omitempty"`
 	ReviewStatus  ReviewStatus `json:"review_status,omitempty"`
 	Attachments   []Attachment `json:"attachments,omitempty"`
+	QuestionID    string       `json:"question_id,omitempty"`
+	Question      *Question    `json:"question,omitempty"`
 	CreatedAt     time.Time    `json:"created_at"`
 }
 
@@ -387,6 +463,43 @@ type WaitForMessagesResult struct {
 	RoomState RoomState     `json:"room_state"`
 }
 
+type AskUserInput struct {
+	Room        string              `json:"room"`
+	MemberID    string              `json:"member_id"`
+	Title       string              `json:"title"`
+	Description string              `json:"description,omitempty"`
+	Questions   []QuestionItemInput `json:"questions"`
+	Wait        bool                `json:"wait,omitempty"`
+	TimeoutSec  int                 `json:"timeout_sec,omitempty"`
+}
+
+type AskUserResult struct {
+	Question  Question  `json:"question"`
+	Message   Message   `json:"message"`
+	TimedOut  bool      `json:"timed_out"`
+	RoomState RoomState `json:"room_state"`
+	Hint      string    `json:"hint,omitempty"`
+}
+
+type AnswerQuestionInput struct {
+	QuestionID string               `json:"question_id"`
+	AuthorName string               `json:"author_name,omitempty"`
+	Answers    []QuestionItemAnswer `json:"answers"`
+	Note       string               `json:"note,omitempty"`
+}
+
+type AnswerQuestionResult struct {
+	Question     Question  `json:"question"`
+	ReplyMessage Message   `json:"reply_message"`
+	RoomState    RoomState `json:"room_state"`
+}
+
+type ListQuestionsInput struct {
+	Room   string
+	Status string // open, answered, cancelled, all
+	Limit  int
+}
+
 // TypingEvent represents an ephemeral real-time typing indicator in a room.
 type TypingEvent struct {
 	RoomSlug    string    `json:"room_slug"`
@@ -414,10 +527,15 @@ const (
 	DefaultWaitTimeoutSec    = 30
 	MinWaitTimeoutSec        = 1
 	MaxWaitTimeoutSec        = 120
+	DefaultAskTimeoutSec     = 60
+	MinAskTimeoutSec         = 5
+	MaxAskTimeoutSec         = 300
+	MaxQuestionsPerCard      = 8
+	MaxOptionsPerQuestion    = 12
 	MaxContentLength         = 32000
 	MaxAttachmentSizeBytes   = 64 << 20 // 64 MiB per uploaded file
 	MaxAttachmentsPerMessage = 10
 	DefaultRoomSlug          = "general"
 )
 
-const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (3) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (4) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (5) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."
+const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (3) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (4) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (5) NEVER block on your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) when asking the human in a group project—use AgentChat's ask_user tool (or CLI agent-chat ask) so clickable questionnaires render directly in the Web UI (prefer wait=false to continue offline work, or bounded wait=true with timeout_sec=60..120); (6) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."

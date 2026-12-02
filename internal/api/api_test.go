@@ -144,15 +144,15 @@ func TestMCPStreamableHTTPAndWebSocketLivePush(t *testing.T) {
 		t.Fatalf("initialize failed: sid=%q out=%v", sid, initOut)
 	}
 
-	// MCP tools/list -> must list all 17 tools.
+	// MCP tools/list -> must list all 19 tools (including ask_user & list_questions).
 	_, listOut := mcpCall(t, ts.URL, sid, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/list",
 	})
 	tools := listOut["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 17 {
-		t.Fatalf("expected 17 MCP tools, got %d", len(tools))
+	if len(tools) != 19 {
+		t.Fatalf("expected 19 MCP tools, got %d", len(tools))
 	}
 
 	var postMsgProps map[string]any
@@ -601,5 +601,101 @@ func TestAttachmentUploadServeDownloadAndPostMessage(t *testing.T) {
 	}
 	if postRes.Message.Attachments[0].Name != "渲染测试.png" || postRes.Message.Attachments[1].Name != "beauty_pass.exr" {
 		t.Fatalf("unexpected attachments on posted message: %+v", postRes.Message.Attachments)
+	}
+}
+
+func TestQuestionAPIFlowAnswerAndCancel(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx := context.Background()
+
+	joinRes, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Claude-Lead",
+		Role:            "Lead",
+		ClientType:      "omp",
+		ConversationRef: "q-api-1",
+	})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	// 1. Create open interactive questionnaire via REST.
+	askBody, _ := json.Marshal(map[string]any{
+		"member_id":   joinRes.Member.MemberID,
+		"title":       "Step C architecture",
+		"description": "Pick approach for emissive volume control.",
+		"questions": []map[string]any{
+			{
+				"prompt":       "Which approach should we ship?",
+				"multi_select": false,
+				"options": []map[string]any{
+					{"label": "Host-neutral VolumeShader flag", "recommended": true},
+					{"label": "Dual geometry split in adapter"},
+				},
+			},
+		},
+		"wait": false,
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/rooms/general/questions", "application/json", bytes.NewReader(askBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST questions failed: resp=%v err=%v", resp, err)
+	}
+	var askRes domain.AskUserResult
+	if err := json.NewDecoder(resp.Body).Decode(&askRes); err != nil {
+		t.Fatalf("decode askRes: %v", err)
+	}
+	_ = resp.Body.Close()
+	if askRes.Question.ID == "" || askRes.Question.Status != domain.QuestionOpen || askRes.Message.Question == nil {
+		t.Fatalf("unexpected askRes: %+v", askRes)
+	}
+
+	// 2. Answer via REST and confirm second answer fails with 409 Conflict.
+	ansBody, _ := json.Marshal(map[string]any{
+		"author_name": "Haku",
+		"answers": []map[string]any{
+			{
+				"question_id":         askRes.Question.Items[0].ID,
+				"selected_option_ids": []string{askRes.Question.Items[0].Options[0].ID},
+			},
+		},
+		"note": "Proceed offline first",
+	})
+	rAns, err := http.Post(ts.URL+"/api/v1/questions/"+askRes.Question.ID+"/answer", "application/json", bytes.NewReader(ansBody))
+	if err != nil || rAns.StatusCode != http.StatusOK {
+		t.Fatalf("POST answer failed: resp=%v err=%v", rAns, err)
+	}
+	var ansRes domain.AnswerQuestionResult
+	_ = json.NewDecoder(rAns.Body).Decode(&ansRes)
+	_ = rAns.Body.Close()
+	if ansRes.Question.Status != domain.QuestionAnswered || ansRes.ReplyMessage.Seq != 2 {
+		t.Fatalf("unexpected ansRes: %+v", ansRes)
+	}
+
+	rDup, err := http.Post(ts.URL+"/api/v1/questions/"+askRes.Question.ID+"/answer", "application/json", bytes.NewReader(ansBody))
+	if err != nil || rDup.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate answer, got resp=%v err=%v", rDup, err)
+	}
+	_ = rDup.Body.Close()
+
+	// 3. Create a second question and cancel it.
+	resp2, err := http.Post(ts.URL+"/api/v1/rooms/general/questions", "application/json", bytes.NewReader(askBody))
+	if err != nil || resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("POST second question failed: resp=%v err=%v", resp2, err)
+	}
+	var askRes2 domain.AskUserResult
+	_ = json.NewDecoder(resp2.Body).Decode(&askRes2)
+	_ = resp2.Body.Close()
+
+	rCancel, err := http.Post(ts.URL+"/api/v1/questions/"+askRes2.Question.ID+"/cancel", "application/json", nil)
+	if err != nil || rCancel.StatusCode != http.StatusOK {
+		t.Fatalf("POST cancel failed: resp=%v err=%v", rCancel, err)
+	}
+	var cancelWrap struct {
+		Question domain.Question `json:"question"`
+	}
+	_ = json.NewDecoder(rCancel.Body).Decode(&cancelWrap)
+	_ = rCancel.Body.Close()
+	if cancelWrap.Question.Status != domain.QuestionCancelled {
+		t.Fatalf("expected cancelled status, got %+v", cancelWrap.Question)
 	}
 }

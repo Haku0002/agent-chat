@@ -44,6 +44,11 @@ func NewRouter(svc *hub.Service, mcp *mcpserver.Server, meta ServerMeta, sec Sec
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/attachments", h.UploadAttachments)
 	mux.HandleFunc("GET /api/v1/attachments/{id}", h.ServeAttachment)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/messages/{seq}/decision", h.ToggleDecision)
+	mux.HandleFunc("GET /api/v1/rooms/{slug}/questions", h.ListQuestions)
+	mux.HandleFunc("POST /api/v1/rooms/{slug}/questions", h.AskUser)
+	mux.HandleFunc("GET /api/v1/questions/{id}", h.GetQuestion)
+	mux.HandleFunc("POST /api/v1/questions/{id}/answer", h.AnswerQuestion)
+	mux.HandleFunc("POST /api/v1/questions/{id}/cancel", h.CancelQuestion)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/wait", h.WaitForMessages)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/export.md", h.ExportMarkdown)
 

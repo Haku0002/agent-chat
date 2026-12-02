@@ -498,6 +498,135 @@ func (s *Service) GetAttachment(ctx context.Context, id string) (domain.Attachme
 	return s.store.GetAttachment(ctx, id)
 }
 
+// --- Interactive Questionnaires ---
+
+// AskUser posts an interactive questionnaire card into a room so human participants
+// can answer directly in the Web UI instead of missing private client terminal modals.
+// When in.Wait is true, it waits cleanly up to timeout_sec (never hanging indefinitely)
+// and wakes in <10ms as soon as the human submits or cancels.
+func (s *Service) AskUser(ctx context.Context, in domain.AskUserInput) (domain.AskUserResult, error) {
+	q, msg, room, member, err := s.store.CreateQuestion(ctx, in)
+	if err != nil {
+		return domain.AskUserResult{}, err
+	}
+
+	s.ClearTyping(room.Slug, member.MemberID)
+	s.emit("message.created", room.Slug, msg)
+	s.emit("question.created", room.Slug, q)
+	s.emit("room.updated", room.Slug, room)
+	s.emit("member.updated", room.Slug, member)
+	s.broker.NotifyRoom(room.Slug, WaitSignal{IsControl: false})
+
+	if !in.Wait {
+		return domain.AskUserResult{
+			Question:  q,
+			Message:   msg,
+			TimedOut:  false,
+			RoomState: room.State(),
+			Hint:      "Interactive questionnaire posted to the Web UI. Continue offline work or wait_for_messages; you will be woken up automatically when the human submits an answer.",
+		}, nil
+	}
+
+	timeoutSec := domain.ClampAskTimeout(in.TimeoutSec)
+	subID, ch := s.broker.SubscribeQuestion(q.ID)
+	defer s.broker.UnsubscribeQuestion(q.ID, subID)
+
+	// Hold an active waiter count so the presence reaper does not demote the agent while waiting.
+	s.enterWait(member.MemberID)
+	defer s.leaveWait(member.MemberID)
+
+	// Re-check after subscribing so an instant answer cannot race with SubscribeQuestion.
+	if fresh, fErr := s.store.GetQuestion(ctx, q.ID); fErr == nil && fresh.Status != domain.QuestionOpen {
+		latestRoom, _ := s.store.GetRoom(ctx, room.Slug)
+		return domain.AskUserResult{
+			Question:  fresh,
+			Message:   msg,
+			TimedOut:  false,
+			RoomState: latestRoom.State(),
+		}, nil
+	}
+
+	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return domain.AskUserResult{}, ctx.Err()
+		case <-timer.C:
+			fresh, _ := s.store.GetQuestion(ctx, q.ID)
+			if fresh.ID == "" {
+				fresh = q
+			}
+			latestRoom, _ := s.store.GetRoom(ctx, room.Slug)
+			return domain.AskUserResult{
+				Question:  fresh,
+				Message:   msg,
+				TimedOut:  fresh.Status == domain.QuestionOpen,
+				RoomState: latestRoom.State(),
+				Hint:      "No answer yet within timeout. The questionnaire card remains clickable in the Web UI — do not stall indefinitely; continue offline work or collaborate in the room and you will be woken when answered.",
+			}, nil
+		case <-ch:
+			fresh, err := s.store.GetQuestion(ctx, q.ID)
+			if err != nil {
+				return domain.AskUserResult{}, err
+			}
+			if fresh.Status == domain.QuestionOpen {
+				continue
+			}
+			latestRoom, _ := s.store.GetRoom(ctx, room.Slug)
+			return domain.AskUserResult{
+				Question:  fresh,
+				Message:   msg,
+				TimedOut:  false,
+				RoomState: latestRoom.State(),
+			}, nil
+		}
+	}
+}
+
+func (s *Service) GetQuestion(ctx context.Context, id string) (domain.Question, error) {
+	return s.store.GetQuestion(ctx, id)
+}
+
+func (s *Service) ListQuestions(ctx context.Context, in domain.ListQuestionsInput) ([]domain.Question, error) {
+	return s.store.ListQuestions(ctx, in)
+}
+
+func (s *Service) AnswerQuestion(ctx context.Context, in domain.AnswerQuestionInput) (domain.AnswerQuestionResult, error) {
+	q, origMsg, replyMsg, room, humanMember, err := s.store.AnswerQuestion(ctx, in)
+	if err != nil {
+		return domain.AnswerQuestionResult{}, err
+	}
+
+	s.emit("question.updated", room.Slug, q)
+	s.emit("message.updated", room.Slug, origMsg)
+	s.emit("message.created", room.Slug, replyMsg)
+	s.emit("room.updated", room.Slug, room)
+	s.emit("member.updated", room.Slug, humanMember)
+	s.broker.NotifyQuestion(q.ID)
+	s.broker.NotifyRoom(room.Slug, WaitSignal{IsControl: false})
+
+	return domain.AnswerQuestionResult{
+		Question:     q,
+		ReplyMessage: replyMsg,
+		RoomState:    room.State(),
+	}, nil
+}
+
+func (s *Service) CancelQuestion(ctx context.Context, id string) (domain.Question, error) {
+	q, origMsg, room, err := s.store.CancelQuestion(ctx, id)
+	if err != nil {
+		return domain.Question{}, err
+	}
+
+	s.emit("question.updated", room.Slug, q)
+	s.emit("message.updated", room.Slug, origMsg)
+	s.emit("room.updated", room.Slug, room)
+	s.broker.NotifyQuestion(q.ID)
+	return q, nil
+}
+
 func (s *Service) SetHumanNickname(ctx context.Context, slug, nickname string) (domain.Member, error) {
 	primary, others, err := s.store.RenameHumanMembers(ctx, slug, nickname)
 	if err != nil {
@@ -588,11 +717,20 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 	}
 
 	wokeWithMessages := false
+	timedOut := false
 	defer func() {
 		if s.leaveWait(member.MemberID) == 0 {
 			nextStatus := domain.StatusIdle
+			debounce := 250 * time.Millisecond
 			if wokeWithMessages && ctx.Err() == nil {
 				nextStatus = domain.StatusWorking
+				debounce = 250 * time.Millisecond
+			} else if timedOut && ctx.Err() == nil {
+				// Foreground polling loops (e.g. MCP wait_for_messages + inbox checks) routinely
+				// have >250ms turnaround between polls. Transition to online after a 1.5s grace
+				// window instead of snapping straight to idle; the reaper handles real 3m inactivity.
+				nextStatus = domain.StatusOnline
+				debounce = 1500 * time.Millisecond
 			}
 			transition := func() {
 				if s.isWaiting(member.MemberID) {
@@ -610,8 +748,8 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 			if ctx.Err() != nil {
 				transition()
 			} else {
-				// Debounce transition so fast timeout/poll loops don't flap listening -> idle/working -> listening.
-				time.AfterFunc(250*time.Millisecond, transition)
+				// Debounce transition so fast timeout/poll loops don't flap listening -> online/working -> listening.
+				time.AfterFunc(debounce, transition)
 			}
 		}
 	}()
@@ -625,6 +763,7 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 			return domain.WaitForMessagesResult{}, ctx.Err()
 
 		case <-timer.C:
+			timedOut = true
 			room, err := s.store.GetRoom(ctx, slug)
 			if err != nil {
 				return domain.WaitForMessagesResult{}, err

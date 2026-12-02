@@ -37,6 +37,7 @@ func scanRoom(sc scanner) (domain.Room, error) {
 		&updatedAt,
 		&r.OnlineCount,
 		&r.MemberCount,
+		&r.OpenQuestionCount,
 	)
 	if err != nil {
 		return domain.Room{}, err
@@ -54,8 +55,9 @@ func scanRoom(sc scanner) (domain.Room, error) {
 const roomSelectCols = `
 	r.slug, r.title, r.topic, r.paused, r.archived, r.max_auto_turns, r.auto_turns_used,
 	r.latest_seq, r.human_last_read_seq, r.created_at, r.updated_at,
-	COALESCE((SELECT COUNT(*) FROM members m WHERE m.room_slug = r.slug AND m.removed = 0 AND m.is_human = 0 AND m.status IN ('online', 'listening', 'thinking')), 0) AS online_count,
-	COALESCE((SELECT COUNT(*) FROM members m WHERE m.room_slug = r.slug AND m.removed = 0 AND m.is_human = 0), 0) AS member_count
+	COALESCE((SELECT COUNT(*) FROM members m WHERE m.room_slug = r.slug AND m.removed = 0 AND m.is_human = 0 AND m.status IN ('online', 'listening', 'thinking', 'working')), 0) AS online_count,
+	COALESCE((SELECT COUNT(*) FROM members m WHERE m.room_slug = r.slug AND m.removed = 0 AND m.is_human = 0), 0) AS member_count,
+	COALESCE((SELECT COUNT(*) FROM questions q WHERE q.room_slug = r.slug AND q.status = 'open'), 0) AS open_question_count
 `
 
 func (s *Store) ListRooms(ctx context.Context, includeArchived bool) ([]domain.Room, error) {
