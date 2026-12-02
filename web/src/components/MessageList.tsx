@@ -48,7 +48,7 @@ interface MessageListProps {
   unreadMentions: Message[];
   mentionReplayNonce: number;
   theme: ThemeMode;
-  onLoadOlderMessages: () => Promise<void>;
+  onLoadOlderMessages: () => Promise<number>;
   onEnsureSeqLoaded: (seq: number) => Promise<boolean>;
   onAckMentionSeq: (seq: number) => void;
   onReply: (msg: Message) => void;
@@ -622,7 +622,16 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
       pinnedRef.current = false;
       setPinnedBottom(false);
     }
-    void onLoadOlderMessages();
+    void onLoadOlderMessages().then(
+      (added) => {
+        if (added === 0) {
+          prependAnchorRef.current = null;
+        }
+      },
+      () => {
+        prependAnchorRef.current = null;
+      },
+    );
   }, [onLoadOlderMessages]);
 
   const startMentionPlayback = useCallback(

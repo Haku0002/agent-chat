@@ -46,6 +46,7 @@ func (s *Store) ExportRoomMarkdown(ctx context.Context, slug string) (string, er
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
+	s.hydrateMessageQuestions(ctx, msgs)
 
 	memberMap := make(map[string]domain.Member, len(members))
 	for _, m := range members {
@@ -118,6 +119,9 @@ func (s *Store) ExportRoomMarkdown(ctx context.Context, slug string) (string, er
 		}
 		if m.CommitSHA != "" {
 			badges = append(badges, "commit:"+m.CommitSHA)
+		}
+		if m.Question != nil {
+			badges = append(badges, "QUESTION:"+string(m.Question.Status))
 		}
 		if m.ReviewStatus != "" {
 			badges = append(badges, "review:"+string(m.ReviewStatus))

@@ -217,7 +217,10 @@ export const App: React.FC = () => {
         setRooms((prev) => upsertRoom(prev, room));
         setMembers(roomMembers);
         const alreadyInRoom = messagesRef.current.length > 0 && messagesRef.current[0]?.room_slug === slug;
-        if (alreadyInRoom) {
+        const prevLastSeq = alreadyInRoom ? (messagesRef.current[messagesRef.current.length - 1]?.seq ?? 0) : 0;
+        const incomingFirstSeq = msgRes.messages[0]?.seq ?? 0;
+        const contiguous = alreadyInRoom && (incomingFirstSeq === 0 || incomingFirstSeq <= prevLastSeq + 1);
+        if (contiguous) {
           const merged = mergeMessages(messagesRef.current, msgRes.messages);
           setMessages(merged);
           setHasOlderMessages(msgRes.has_more && (merged[0]?.seq ?? 1) > 1);
@@ -247,11 +250,11 @@ export const App: React.FC = () => {
           }
         }
         setTypingMap(nextTyping);
-        // Adopt backend's stored human display_name if local nickname is still default "Human".
+        // Treat backend human member's display_name as the authoritative nickname across tabs.
         const humanMember = roomMembers.find((m) => m.is_human);
-        if (humanMember && humanMember.display_name) {
+        if (humanMember && humanMember.display_name && humanMember.display_name !== "Human") {
           setHumanNickname((cur) => {
-            if (cur === "Human" && humanMember.display_name !== "Human") {
+            if (cur !== humanMember.display_name) {
               setStoredNickname(humanMember.display_name);
               return humanMember.display_name;
             }
@@ -271,11 +274,11 @@ export const App: React.FC = () => {
     [scheduleMarkHumanRead],
   );
 
-  const handleLoadOlderMessages = useCallback(async () => {
+  const handleLoadOlderMessages = useCallback(async (): Promise<number> => {
     const slug = activeSlugRef.current;
     const cur = messagesRef.current;
     const oldestSeq = cur[0]?.seq ?? 0;
-    if (!slug || oldestSeq <= 1 || !hasOlderRef.current || loadingOlder) return;
+    if (!slug || oldestSeq <= 1 || !hasOlderRef.current || loadingOlder) return 0;
     setLoadingOlder(true);
     try {
       const older = await api.readMessages(slug, {
@@ -283,11 +286,13 @@ export const App: React.FC = () => {
         limit: 200,
         includePasses: true,
       });
-      if (activeSlugRef.current !== slug) return;
+      if (activeSlugRef.current !== slug) return 0;
       setMessages((prev) => mergeMessages(prev, older.messages));
       setHasOlderMessages(older.has_more);
+      return older.messages.length;
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "加载更早消息失败");
+      return 0;
     } finally {
       setLoadingOlder(false);
     }
@@ -370,6 +375,15 @@ export const App: React.FC = () => {
         case "member.updated":
           if (ev.room_slug === activeSlugRef.current) {
             setMembers((prev) => upsertMember(prev, ev.payload));
+            if (ev.payload.is_human && ev.payload.display_name && ev.payload.display_name !== "Human") {
+              setHumanNickname((cur) => {
+                if (cur !== ev.payload.display_name) {
+                  setStoredNickname(ev.payload.display_name);
+                  return ev.payload.display_name;
+                }
+                return cur;
+              });
+            }
           }
           break;
         case "member.removed":

@@ -612,7 +612,9 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  column-gap: 12px;
   padding: 10px 18px;
   border-bottom: 1px solid var(--hairline);
   background: var(--room-chrome);
@@ -620,8 +622,8 @@ button:disabled {
 }
 
 .room-header-left {
-  min-width: 0;
-  flex: 1;
+  min-width: 180px;
+  flex: 1 1 200px;
 }
 
 .room-title-row {
@@ -664,9 +666,9 @@ button:disabled {
 }
 
 .header-search-input {
-  width: 175px;
+  width: 152px;
   height: 29px;
-  padding: 0 26px 0 26px;
+  padding: 0 24px 0 26px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--hairline);
   background: var(--room-well);
@@ -675,7 +677,7 @@ button:disabled {
   transition: border-color 140ms var(--ease-out), width 180ms var(--ease-out);
 }
 .header-search-input:focus {
-  width: 220px;
+  width: 196px;
   border-color: var(--signal-accent);
   outline: none;
 }
@@ -721,8 +723,11 @@ button:disabled {
 .room-header-right {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* Buttons */

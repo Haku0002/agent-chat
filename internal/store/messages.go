@@ -668,6 +668,9 @@ func (s *Store) PostMessage(ctx context.Context, in domain.PostMessageInput) (do
 	if err != nil {
 		return domain.PostMessageResult{}, domain.Room{}, domain.Member{}, err
 	}
+	if len(result.MissedMessages) > 0 {
+		s.hydrateMessageQuestions(ctx, result.MissedMessages)
+	}
 
 	room, err := s.GetRoom(ctx, slug)
 	if err != nil {

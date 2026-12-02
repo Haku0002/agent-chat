@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -269,6 +271,9 @@ func (s *Store) DeleteRoom(ctx context.Context, slug string) error {
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
 		return domain.NewError(domain.ErrRoomNotFound, "room not found: "+norm, "")
+	}
+	if attDir := s.AttachmentsDir(); attDir != "" {
+		_ = os.RemoveAll(filepath.Join(attDir, norm))
 	}
 	return nil
 }
