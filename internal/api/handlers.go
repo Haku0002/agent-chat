@@ -54,7 +54,7 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		switch de.Code {
 		case domain.ErrRoomNotFound, domain.ErrMemberNotFound, domain.ErrReplyTargetNotFound, domain.ErrQuestionNotFound:
 			status = http.StatusNotFound
-		case domain.ErrRoomAlreadyExists, domain.ErrQuestionClosed:
+		case domain.ErrRoomAlreadyExists, domain.ErrQuestionClosed, domain.ErrRoomMismatch:
 			status = http.StatusConflict
 		case domain.ErrRoomPaused, domain.ErrMemberMuted, domain.ErrMemberRemoved, domain.ErrAutoTurnLimitReached:
 			status = http.StatusConflict
@@ -115,12 +115,13 @@ func (h *Handlers) Meta(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) ListRooms(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeArchived := q.Get("include_archived") == "true" || q.Get("include_archived") == "1"
-	rooms, err := h.svc.ListRooms(r.Context(), includeArchived)
+	workspace := strings.TrimSpace(q.Get("workspace"))
+	res, err := h.svc.ListRoomsWithMatch(r.Context(), includeArchived, workspace)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handlers) CreateRoom(w http.ResponseWriter, r *http.Request) {
@@ -182,13 +183,15 @@ func (h *Handlers) ListMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) JoinRoom(w http.ResponseWriter, r *http.Request) {
-	slug := r.PathValue("slug")
+	slug := strings.TrimSpace(r.PathValue("slug"))
 	var in domain.JoinRoomInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	in.Room = slug
+	if slug != "" {
+		in.Room = slug
+	}
 	res, err := h.svc.JoinRoom(r.Context(), in)
 	if err != nil {
 		writeDomainError(w, err)

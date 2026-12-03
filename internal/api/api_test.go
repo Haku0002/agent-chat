@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -761,5 +762,103 @@ func TestReadMessagesTailAndBeforeSeqPagination(t *testing.T) {
 	}
 	if olderRes.Messages[0].Seq != 1 || olderRes.Messages[29].Seq != 30 {
 		t.Fatalf("expected #1..#30 ascending, got #%d..#%d", olderRes.Messages[0].Seq, olderRes.Messages[29].Seq)
+	}
+}
+
+func TestAPIJoinByCodeAndWorkspaceMatch(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx := context.Background()
+
+	billingRoom, err := svc.CreateRoom(ctx, domain.CreateRoomInput{
+		Slug:      "billing",
+		Title:     "Billing Design/Review",
+		Topic:     "Billing service",
+		Workspace: `D:\repos\billing`,
+	})
+	if err != nil {
+		t.Fatalf("create #billing: %v", err)
+	}
+
+	// 1. GET /api/v1/rooms?workspace=... recommends #billing.
+	resp, err := http.Get(ts.URL + "/api/v1/rooms?workspace=" + url.QueryEscape(`D:\repos\billing`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET rooms with workspace failed: resp=%v err=%v", resp, err)
+	}
+	var listRes domain.ListRoomsResult
+	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
+		t.Fatalf("decode listRes: %v", err)
+	}
+	_ = resp.Body.Close()
+	if listRes.RecommendedRoom != "billing" || listRes.Ambiguous {
+		t.Fatalf("expected recommended_room=billing, got %+v", listRes)
+	}
+
+	// 2. POST /api/v1/rooms/general/members from D:\repos\billing -> 409 Conflict (ROOM_MISMATCH).
+	mismatchPayload := `{"agent_name":"WrongBot","workspace":"D:\\repos\\billing"}`
+	respMismatch, err := http.Post(ts.URL+"/api/v1/rooms/general/members", "application/json", bytes.NewBufferString(mismatchPayload))
+	if err != nil {
+		t.Fatalf("POST mismatch join: %v", err)
+	}
+	_ = respMismatch.Body.Close()
+	if respMismatch.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for ROOM_MISMATCH, got %d", respMismatch.StatusCode)
+	}
+
+	// 3. POST /api/v1/join with join_code alone resolves #billing -> 200 OK.
+	joinPayload := fmt.Sprintf(`{"join_code":%q,"agent_name":"CodeJoiner","workspace":"D:\\repos\\billing"}`, billingRoom.JoinCode)
+	respJoin, err := http.Post(ts.URL+"/api/v1/join", "application/json", bytes.NewBufferString(joinPayload))
+	if err != nil || respJoin.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/join failed: resp=%v err=%v", respJoin, err)
+	}
+	var joinRes domain.JoinRoomResult
+	if err := json.NewDecoder(respJoin.Body).Decode(&joinRes); err != nil {
+		t.Fatalf("decode joinRes: %v", err)
+	}
+	_ = respJoin.Body.Close()
+	if joinRes.Room.Slug != "billing" || joinRes.Member.MemberID == "" {
+		t.Fatalf("expected resolved #billing join, got %+v", joinRes)
+	}
+
+	// 4. MCP list_rooms(workspace=...) + join_room(join_code=...) over Streamable HTTP.
+	initResp, _ := mcpCall(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	sid := initResp.Header.Get(mcpserver.SessionHeader)
+
+	_, mcpListOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "list_rooms",
+			"arguments": map[string]any{"workspace": `D:\repos\billing`},
+		},
+	})
+	mcpListText := mcpListOut["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	var mcpListRes domain.ListRoomsResult
+	if err := json.Unmarshal([]byte(mcpListText), &mcpListRes); err != nil || mcpListRes.RecommendedRoom != "billing" {
+		t.Fatalf("expected MCP list_rooms recommended_room=billing, got %s err=%v", mcpListText, err)
+	}
+
+	_, mcpJoinOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "join_room",
+			"arguments": map[string]any{
+				"join_code":  billingRoom.JoinCode,
+				"agent_name": "MCP-Code-Bot",
+				"workspace":  `D:\repos\billing`,
+			},
+		},
+	})
+	mcpJoinText := mcpJoinOut["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	var mcpJoinRes domain.JoinRoomResult
+	if err := json.Unmarshal([]byte(mcpJoinText), &mcpJoinRes); err != nil || mcpJoinRes.Room.Slug != "billing" {
+		t.Fatalf("expected MCP join_room by join_code to resolve #billing, got %s err=%v", mcpJoinText, err)
 	}
 }

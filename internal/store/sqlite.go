@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     slug                TEXT PRIMARY KEY,
     title               TEXT NOT NULL,
     topic               TEXT NOT NULL DEFAULT '',
+    workspace           TEXT NOT NULL DEFAULT '',
+    join_code           TEXT NOT NULL DEFAULT '',
     paused              INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     archived            INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     max_auto_turns      INTEGER NOT NULL DEFAULT 12 CHECK (max_auto_turns >= 0),
@@ -197,6 +199,22 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE rooms ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))`); err != nil {
 			return fmt.Errorf("add archived column: %w", err)
 		}
+	}
+	if !roomCols["workspace"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE rooms ADD COLUMN workspace TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add workspace column: %w", err)
+		}
+	}
+	if !roomCols["join_code"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE rooms ADD COLUMN join_code TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add join_code column: %w", err)
+		}
+	}
+	if err := backfillRoomJoinCodes(ctx, db); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_join_code ON rooms(join_code) WHERE join_code != ''`); err != nil {
+		return fmt.Errorf("create join_code index: %w", err)
 	}
 
 	memberCols, err := tableColumns(ctx, db, "members")
@@ -442,13 +460,75 @@ func (s *Store) bootstrap(ctx context.Context) error {
 	}
 	if count == 0 {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO rooms (slug, title, topic, paused, max_auto_turns, auto_turns_used, latest_seq, human_last_read_seq, created_at, updated_at)
-			VALUES (?, ?, ?, 0, ?, 0, 0, 0, ?, ?)
-		`, domain.DefaultRoomSlug, "General", "Default multi-agent discussion room. Introduce your role, workspace, and wait for messages.", domain.DefaultMaxAutoTurns, now, now); err != nil {
+			INSERT INTO rooms (slug, title, topic, workspace, join_code, paused, max_auto_turns, auto_turns_used, latest_seq, human_last_read_seq, created_at, updated_at)
+			VALUES (?, ?, ?, '', ?, 0, ?, 0, 0, 0, ?, ?)
+		`, domain.DefaultRoomSlug, "General", "Default multi-agent discussion room. Introduce your role, workspace, and wait for messages.", domain.NewJoinCode(), domain.DefaultMaxAutoTurns, now, now); err != nil {
 			return fmt.Errorf("seed default room: %w", err)
 		}
 	}
 
+	return tx.Commit()
+}
+
+func backfillRoomJoinCodes(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT slug FROM rooms WHERE join_code = ''`)
+	if err != nil {
+		return fmt.Errorf("query rooms missing join_code: %w", err)
+	}
+	var missing []string
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan room slug for join_code: %w", err)
+		}
+		missing = append(missing, slug)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if len(missing) == 0 {
+		return nil
+	}
+
+	used := make(map[string]bool)
+	usedRows, err := db.QueryContext(ctx, `SELECT join_code FROM rooms WHERE join_code != ''`)
+	if err == nil {
+		for usedRows.Next() {
+			var c string
+			if usedRows.Scan(&c) == nil && c != "" {
+				used[c] = true
+			}
+		}
+		usedRows.Close()
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin backfill join_code tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, slug := range missing {
+		var code string
+		for attempt := 0; attempt < 32; attempt++ {
+			candidate := domain.NewJoinCode()
+			if !used[candidate] {
+				code = candidate
+				used[candidate] = true
+				break
+			}
+		}
+		if code == "" {
+			return fmt.Errorf("failed to allocate unique join_code for room %s", slug)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE rooms SET join_code = ? WHERE slug = ?`, code, slug); err != nil {
+			return fmt.Errorf("backfill join_code for %s: %w", slug, err)
+		}
+	}
 	return tx.Commit()
 }
 

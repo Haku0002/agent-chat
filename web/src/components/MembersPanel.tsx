@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import {
   type Member,
+  type Room,
+  buildQuickJoinCommand,
   getClientVisual,
 } from "../types/domain";
 
@@ -27,7 +29,7 @@ const STATUS_LABELS: Record<Member["status"], string> = {
 };
 
 interface MembersPanelProps {
-  roomSlug: string;
+  room: Room;
   members: Member[];
   humanNickname: string;
   mobileOpen: boolean;
@@ -43,7 +45,7 @@ interface MembersPanelProps {
 }
 
 export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
-  roomSlug,
+  room,
   members,
   humanNickname,
   mobileOpen,
@@ -54,6 +56,7 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
   onOpenConnect,
   onNotify,
 }) => {
+  const roomSlug = room.slug;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editRole, setEditRole] = useState("");
@@ -116,7 +119,7 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
             style={{ fontSize: 11, border: "none", padding: "3px 7px", borderRadius: 4 }}
             onClick={onOpenConnect}
           >
-            + Connect
+            + 邀请
           </button>
           {mobileOpen && (
             <button
@@ -214,9 +217,17 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
           {members.filter((m) => !m.is_human).length === 0 ? (
             <div style={{ padding: "14px 10px", fontSize: 12, color: "var(--ink-tertiary)", textAlign: "center" }}>
               No AI agents bound to <code>#{roomSlug}</code> yet.
-              <div style={{ marginTop: 8 }}>
+              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void copyText("empty-join", buildQuickJoinCommand(room), `#${roomSlug} 入群指令`)}
+                >
+                  {copiedKey === "empty-join" ? <Check size={13} /> : <Copy size={13} />}
+                  <span>复制 #{roomSlug} 入群指令</span>
+                </button>
                 <button type="button" className="btn" onClick={onOpenConnect}>
-                  <PlugZap size={13} /> Setup MCP Client
+                  <PlugZap size={13} /> 邀请 / 配置客户端
                 </button>
               </div>
             </div>

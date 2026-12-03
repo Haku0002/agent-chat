@@ -102,6 +102,46 @@ func (s *Store) GetMember(ctx context.Context, slug, memberID string) (domain.Me
 	return m, nil
 }
 
+// HasRebindableMember reports whether JoinRoom for this input would rebind an existing
+// non-removed member or pre-invited seat in the target room rather than creating a brand-new member.
+func (s *Store) HasRebindableMember(ctx context.Context, slug string, in domain.JoinRoomInput) (bool, error) {
+	norm, err := domain.ValidateSlug(slug)
+	if err != nil {
+		return false, err
+	}
+	if in.IsHuman {
+		return true, nil
+	}
+	var existingID string
+	if in.MemberID != "" {
+		_ = s.reader.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND member_id = ? AND removed = 0`, norm, in.MemberID).Scan(&existingID)
+		if existingID != "" {
+			return true, nil
+		}
+	}
+	agentID := domain.NormalizeAgentID(strings.TrimSpace(in.AgentName))
+	convRef := strings.TrimSpace(in.ConversationRef)
+	if convRef != "" {
+		_ = s.reader.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND is_human = 0 AND conversation_ref = ? AND removed = 0 LIMIT 1`, norm, convRef).Scan(&existingID)
+		if existingID != "" {
+			return true, nil
+		}
+	}
+	if in.MCPSessionID != "" && agentID != "" {
+		_ = s.reader.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND agent_id = ? AND mcp_session_id = ? AND removed = 0 LIMIT 1`, norm, agentID, in.MCPSessionID).Scan(&existingID)
+		if existingID != "" {
+			return true, nil
+		}
+	}
+	if agentID != "" {
+		_ = s.reader.QueryRowContext(ctx, `SELECT member_id FROM members WHERE room_slug = ? AND agent_id = ? AND status = 'offline' AND conversation_ref = '' AND mcp_session_id = '' AND removed = 0 LIMIT 1`, norm, agentID).Scan(&existingID)
+		if existingID != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // JoinRoom registers or rebinds an AI or human participant into a room and returns
 // the room state, active roster, and recent messages.
 func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.JoinRoomResult, error) {

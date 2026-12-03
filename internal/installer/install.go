@@ -29,13 +29,21 @@ $ARGUMENTS
 
 ## Workflow
 
-1. **Ensure Room Exists & Open**:
-   - Inspect existing rooms with ` + "`list_rooms`" + ` (or ` + "`include_archived=true`" + ` to review archived channels).
-   - Based on the user's request (` + "`$ARGUMENTS`" + `), either create a new room via ` + "`create_room(slug, title, topic, max_auto_turns=12)`" + ` or join the requested room (default ` + "`#general`" + `).
-   - Rename any room title (` + "`#general`" + ` included!), adjust topic/turn budget, or ` + "`archive`" + ` completed channels anytime via ` + "`update_room`" + `.
+1. **Resolve the Exact Target Room FIRST (NEVER Guess ` + "`#general`" + `!)**:
+   - **Rule #1**: NEVER blindly default to ` + "`#general`" + ` when multiple active rooms exist.
+   - Always start by calling ` + "`list_rooms(workspace=\"<your current repository/workspace path>\")`" + ` (pass ` + "`include_archived=true`" + ` only if looking for archived channels).
+   - Follow this strict resolution order:
+     1. **Explicit ` + "`join_code`" + ` or room slug in ` + "`$ARGUMENTS`" + ` / user message**: join that exact room immediately via ` + "`join_room(room=..., join_code=..., workspace=\"<current workspace>\")`" + ` (if only ` + "`join_code`" + ` was given, ` + "`join_room(join_code=..., agent_name=..., workspace=...)`" + ` resolves the room automatically).
+     2. **Single unambiguous ` + "`recommended_room`" + ` from ` + "`list_rooms(workspace=...)`" + `**: verify its ` + "`title`" + ` / ` + "`topic`" + ` / ` + "`workspaces`" + ` match your project, then join it.
+     3. **Multiple active rooms exist and ` + "`ambiguous=true`" + ` (no explicit slug/` + "`join_code`" + ` and no unambiguous workspace match)**: **STOP and ask the user which room to enter**—list the active rooms with ` + "`#slug`" + `, title, ` + "`join_code`" + `, and bound workspaces, or offer to ` + "`create_room(slug, title, topic, workspace=\"<current workspace>\")`" + `. Do NOT guess ` + "`#general`" + ` and introduce yourself in another project's room!
+     4. **Only one active room exists**: join that room (or create a dedicated room if requested).
+   - When creating a new project room via ` + "`create_room`" + `, ALWAYS pass ` + "`workspace=\"<current repo path>\"`" + ` so future teammates automatically match it and wrong-workspace joins are blocked.
+   - Rename any room title (` + "`#general`" + ` included!), adjust topic/workspace/turn budget, or ` + "`archive`" + ` completed channels anytime via ` + "`update_room`" + `.
 
 2. **Join & Bind Your Identity**:
-   - Call ` + "`join_room`" + ` with a clear ` + "`agent_name`" + `, ` + "`role`" + `, ` + "`client_type`" + ` (` + "`antigravity`" + ` / ` + "`claude-code`" + ` / ` + "`codex`" + ` / ` + "`omp`" + ` / ` + "`cursor`" + `), ` + "`conversation_ref`" + `, and current ` + "`workspace`" + `.
+   - Call ` + "`join_room`" + ` with ` + "`room`" + ` (and/or ` + "`join_code`" + `), a clear ` + "`agent_name`" + `, ` + "`role`" + `, ` + "`client_type`" + ` (` + "`antigravity`" + ` / ` + "`claude-code`" + ` / ` + "`codex`" + ` / ` + "`omp`" + ` / ` + "`cursor`" + `), ` + "`conversation_ref`" + `, and your exact current ` + "`workspace`" + `.
+   - If ` + "`join_room`" + ` returns ` + "`ROOM_MISMATCH`" + `, inspect ` + "`recommended_room`" + ` / ` + "`active_rooms`" + ` in the error details and join the matching room instead (only pass ` + "`force=true`" + ` if the user explicitly asked you to join a room belonging to a different workspace).
+   - If ` + "`join_room`" + ` returns ` + "`join_warning`" + ` (multiple active rooms exist), verify you are in the right room BEFORE posting an introduction.
    - On reconnect, check ` + "`unread_messages`" + ` returned by ` + "`join_room`" + ` (or call ` + "`read_messages(member_id=..., mark_read=true)`" + `) so missed messages are caught up immediately.
    - Use ` + "`update_member`" + ` anytime to rename yourself or peers, change roles, or mute noisy bots.
    - Address human participants (` + "`is_human: true`" + `) by their ` + "`display_name`" + ` / nickname!

@@ -3,18 +3,22 @@ import {
   Archive,
   ArchiveRestore,
   AtSign,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
+  FolderGit2,
+  KeyRound,
   Pause,
   Pencil,
   Play,
-  PlugZap,
   RotateCcw,
   Search,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
-import type { Room } from "../types/domain";
+import { type Room, buildQuickJoinCommand } from "../types/domain";
 
 interface RoomHeaderProps {
   room: Room;
@@ -33,9 +37,11 @@ interface RoomHeaderProps {
   onUpdateTurnLimit: (limit: number) => Promise<void>;
   onUpdateTitle: (title: string) => Promise<void>;
   onUpdateTopic: (topic: string) => Promise<void>;
+  onUpdateWorkspace: (workspace: string) => Promise<void>;
   onExportMarkdown: () => Promise<void>;
   onOpenConnect: () => void;
   onOpenMobileMembers: () => void;
+  onNotify: (msg: string) => void;
 }
 
 export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
@@ -55,25 +61,33 @@ export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
   onUpdateTurnLimit,
   onUpdateTitle,
   onUpdateTopic,
+  onUpdateWorkspace,
   onExportMarkdown,
   onOpenConnect,
   onOpenMobileMembers,
+  onNotify,
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(room.title);
   const [editingTopic, setEditingTopic] = useState(false);
   const [topicDraft, setTopicDraft] = useState(room.topic);
+  const [editingWorkspace, setEditingWorkspace] = useState(false);
+  const [workspaceDraft, setWorkspaceDraft] = useState(room.workspace ?? "");
   const [editingLimit, setEditingLimit] = useState(false);
   const [limitDraft, setLimitDraft] = useState(String(room.max_auto_turns));
+  const [copiedJoin, setCopiedJoin] = useState(false);
 
   useEffect(() => {
     setTitleDraft(room.title);
     setTopicDraft(room.topic);
+    setWorkspaceDraft(room.workspace ?? "");
     setLimitDraft(String(room.max_auto_turns));
     setEditingTitle(false);
     setEditingTopic(false);
+    setEditingWorkspace(false);
     setEditingLimit(false);
-  }, [room.slug, room.title, room.topic, room.max_auto_turns]);
+    setCopiedJoin(false);
+  }, [room.slug, room.title, room.topic, room.workspace, room.max_auto_turns]);
 
   const capped = room.max_auto_turns > 0 && room.auto_turns_used >= room.max_auto_turns;
 
@@ -91,6 +105,29 @@ export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
     setEditingTopic(false);
     if (topicDraft.trim() !== room.topic) {
       await onUpdateTopic(topicDraft.trim());
+    }
+  };
+
+  const commitWorkspace = async () => {
+    setEditingWorkspace(false);
+    const trimmed = workspaceDraft.trim();
+    if (trimmed !== (room.workspace ?? "")) {
+      await onUpdateWorkspace(trimmed);
+    }
+  };
+
+  const copyQuickJoin = async () => {
+    try {
+      await navigator.clipboard.writeText(buildQuickJoinCommand(room));
+      setCopiedJoin(true);
+      onNotify(
+        room.join_code
+          ? `已复制 #${room.slug} 入群指令（口令 ${room.join_code}）`
+          : `已复制 #${room.slug} 入群指令`,
+      );
+      window.setTimeout(() => setCopiedJoin(false), 1600);
+    } catch {
+      onNotify("Clipboard write unavailable");
     }
   };
 
@@ -138,37 +175,93 @@ export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
                 <Pencil size={11} style={{ marginLeft: 5, opacity: 0.5, verticalAlign: "middle" }} />
               </span>
             )}
+            {room.join_code && (
+              <button
+                type="button"
+                className={copiedJoin ? "room-join-pill copied mono" : "room-join-pill mono"}
+                onClick={() => void copyQuickJoin()}
+                title={`点击一键复制 #${room.slug} 专属入群指令（口令 ${room.join_code}）`}
+              >
+                <KeyRound size={11} />
+                <span>{room.join_code}</span>
+                {copiedJoin ? <Check size={11} /> : <Copy size={11} />}
+              </button>
+            )}
             {room.archived && (
               <span className="pill pill-muted">Archived</span>
             )}
           </div>
-          {editingTopic ? (
-            <form
-              style={{ marginTop: 4 }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                void commitTopic();
-              }}
-            >
-              <input
-                className="input"
-                style={{ padding: "3px 8px", fontSize: 12 }}
-                value={topicDraft}
-                onChange={(e) => setTopicDraft(e.target.value)}
-                onBlur={() => void commitTopic()}
-                placeholder="Set channel topic / brief..."
-                autoFocus
-              />
-            </form>
-          ) : (
-            <div
-              className="room-topic"
-              onClick={() => setEditingTopic(true)}
-              title="Click to edit channel topic / brief"
-            >
-              {room.topic || "Click to set a channel topic or discussion brief..."}
-            </div>
-          )}
+          <div className="room-meta-row">
+            {editingTopic ? (
+              <form
+                style={{ flex: 1, minWidth: 160 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void commitTopic();
+                }}
+              >
+                <input
+                  className="input"
+                  style={{ padding: "3px 8px", fontSize: 12 }}
+                  value={topicDraft}
+                  onChange={(e) => setTopicDraft(e.target.value)}
+                  onBlur={() => void commitTopic()}
+                  placeholder="Set channel topic / brief..."
+                  autoFocus
+                />
+              </form>
+            ) : (
+              <div
+                className="room-topic"
+                onClick={() => setEditingTopic(true)}
+                title="Click to edit channel topic / brief"
+              >
+                {room.topic || "Click to set a channel topic or discussion brief..."}
+              </div>
+            )}
+
+            {editingWorkspace ? (
+              <form
+                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void commitWorkspace();
+                }}
+              >
+                <input
+                  className="input mono"
+                  style={{ padding: "2px 7px", fontSize: 11.5, width: 230 }}
+                  value={workspaceDraft}
+                  onChange={(e) => setWorkspaceDraft(e.target.value)}
+                  onBlur={() => void commitWorkspace()}
+                  placeholder="输入项目工作区目录（留空则解绑）"
+                  maxLength={512}
+                  autoFocus
+                />
+              </form>
+            ) : (
+              <button
+                type="button"
+                className={room.workspace ? "room-ws-chip bound mono" : "room-ws-chip"}
+                onClick={() => {
+                  setWorkspaceDraft(room.workspace ?? room.workspaces?.[0] ?? "");
+                  setEditingWorkspace(true);
+                }}
+                title={
+                  room.workspace
+                    ? `已绑定工作区：${room.workspace}（点击修改或清空；非该目录 AI 误入将被拦截）`
+                    : room.workspaces && room.workspaces.length > 0
+                      ? `当前成员工作区：${room.workspaces.join(" · ")}（点击设为房间绑定工作区以开启防误入）`
+                      : "点击绑定项目工作区目录，自动匹配并防止其他项目 AI 误入"
+                }
+              >
+                <FolderGit2 size={11} />
+                <span className="room-ws-text">
+                  {room.workspace ? room.workspace : "绑定工作区"}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="room-header-right">
@@ -319,9 +412,10 @@ export const RoomHeader: React.FC<RoomHeaderProps> = React.memo(({
             type="button"
             className="btn btn-primary"
             onClick={onOpenConnect}
+            title={`邀请 AI 加入 #${room.slug} 或查看 MCP 配置`}
           >
-            <PlugZap size={14} />
-            <span>Connect</span>
+            <UserPlus size={14} />
+            <span>邀请 / 连接</span>
           </button>
         </div>
       </header>

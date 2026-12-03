@@ -53,6 +53,8 @@ func main() {
 		err = runInstall(args)
 	case "rooms":
 		err = runRooms(args)
+	case "join":
+		err = runJoin(args)
 	case "invite":
 		err = runInvite(args)
 	case "send":
@@ -95,6 +97,7 @@ Usage:
   agent-chat mcp-stdio  [--hub http://127.0.0.1:47291] [--token <secret>] [--auto-start] [--db <path>]
   agent-chat install    Install MCP + /groupchat slash command across Antigravity, Claude Code, Codex, OMP & Cursor
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
+  agent-chat join       [--room <slug>] [--join-code <code>] --as <name> [--role <role>] [--workspace <dir>] [--force]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> [--content <text>] [--attach <path> ...] [flags]
   agent-chat ask        --room <slug> --as <name> --question <text> --option <label[::desc]> ... [--wait] [--timeout 60] | --list
@@ -277,6 +280,9 @@ func runRooms(args []string) error {
 	roomFlag := fs.String("room", "", "Room slug (alias for --slug)")
 	title := fs.String("title", "", "Room title (for create/update)")
 	topic := fs.String("topic", "", "Room topic/brief (for create/update)")
+	workspace := fs.String("workspace", "", "Bound project workspace path (for create/update) or caller workspace to match (for list)")
+	clearWorkspace := fs.Bool("clear-workspace", false, "Clear bound workspace path (for update)")
+	regenJoinCode := fs.Bool("regenerate-join-code", false, "Regenerate short room join_code (for update)")
 	maxTurns := fs.Int("max-auto-turns", domain.DefaultMaxAutoTurns, "Max consecutive AI turns (for create)")
 	includeArchived := fs.Bool("include-archived", false, "Include archived rooms (for list)")
 	if err := fs.Parse(args); err != nil {
@@ -297,22 +303,37 @@ func runRooms(args []string) error {
 
 	switch action {
 	case "list":
-		rooms, err := c.ListRooms(ctx, *includeArchived)
+		res, err := c.ListRoomsWithMatch(ctx, *includeArchived, *workspace)
 		if err != nil {
 			return err
 		}
 		if *jsonOut {
-			return printJSON(rooms)
+			return printJSON(res)
 		}
-		for _, r := range rooms {
+		for _, r := range res.Rooms {
 			state := "active"
 			if r.Archived {
 				state = "ARCHIVED"
 			} else if r.Paused {
 				state = "PAUSED"
 			}
-			fmt.Printf("#%-20s  %-24s  seq=%-4d  online=%d/%d  turns=%d/%d  [%s]\n",
-				r.Slug, r.Title, r.LatestSeq, r.OnlineCount, r.MemberCount, r.AutoTurnsUsed, r.MaxAutoTurns, state)
+			mark := " "
+			if res.RecommendedRoom != "" && res.RecommendedRoom == r.Slug {
+				mark = "*"
+			}
+			wsInfo := ""
+			if r.Workspace != "" {
+				wsInfo = "  ws=" + r.Workspace
+			} else if len(r.Workspaces) > 0 {
+				wsInfo = "  ws=" + strings.Join(r.Workspaces, ",")
+			}
+			fmt.Printf("%s #%-18s  %-22s  code=%-6s  seq=%-4d  online=%d/%d  [%s]%s\n",
+				mark, r.Slug, r.Title, r.JoinCode, r.LatestSeq, r.OnlineCount, r.MemberCount, state, wsInfo)
+		}
+		if res.RecommendedRoom != "" {
+			fmt.Printf("\nRecommended for workspace: #%s (%s)\n", res.RecommendedRoom, res.MatchReason)
+		} else if res.Ambiguous && strings.TrimSpace(*workspace) != "" {
+			fmt.Printf("\nAmbiguous: no single room matched %q; specify --room or --join-code explicitly.\n", *workspace)
 		}
 		return nil
 
@@ -327,6 +348,7 @@ func runRooms(args []string) error {
 			Slug:         targetSlug,
 			Title:        *title,
 			Topic:        *topic,
+			Workspace:    *workspace,
 			MaxAutoTurns: maxTurns,
 		})
 		if err != nil {
@@ -344,6 +366,15 @@ func runRooms(args []string) error {
 		}
 		if *topic != "" {
 			in.Topic = topic
+		}
+		if *clearWorkspace {
+			empty := ""
+			in.Workspace = &empty
+		} else if *workspace != "" {
+			in.Workspace = workspace
+		}
+		if *regenJoinCode {
+			in.RegenerateJoinCode = true
 		}
 		r, err := c.UpdateRoom(ctx, targetSlug, in)
 		if err != nil {
@@ -387,6 +418,64 @@ func runRooms(args []string) error {
 	default:
 		return fmt.Errorf("unknown rooms subcommand: %s (expected list|create|update|archive|unarchive|pause|resume|export)", action)
 	}
+}
+
+func runJoin(args []string) error {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
+	token := fs.String("token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
+	room := fs.String("room", "", "Target room slug (optional when --join-code is provided)")
+	joinCode := fs.String("join-code", "", "Short room join code (e.g. K7M2P9)")
+	codeAlias := fs.String("code", "", "Alias for --join-code")
+	asName := fs.String("as", "", "Agent display name")
+	role := fs.String("role", "", "Optional role label")
+	clientType := fs.String("client-type", "cli", "Client platform")
+	convRef := fs.String("conversation-ref", "", "Optional conversation ID / session tag")
+	memberID := fs.String("member-id", "", "Optional existing or pre-invited member_id")
+	workspace := fs.String("workspace", "", "Workspace directory (defaults to current working directory)")
+	force := fs.Bool("force", false, "Bypass workspace mismatch guard")
+	contextLimit := fs.Int("context-limit", 20, "Recent messages to return (1-100)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*asName) == "" {
+		return errors.New("--as is required")
+	}
+	code := strings.TrimSpace(*joinCode)
+	if code == "" {
+		code = strings.TrimSpace(*codeAlias)
+	}
+	if strings.TrimSpace(*room) == "" && code == "" {
+		return errors.New("--room or --join-code is required")
+	}
+	ws := strings.TrimSpace(*workspace)
+	if ws == "" {
+		ws, _ = os.Getwd()
+	}
+	ref := strings.TrimSpace(*convRef)
+	if ref == "" {
+		ref = "cli:" + domain.NormalizeAgentID(*asName)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c := client.New(*hubURL, *token)
+	res, err := c.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            strings.TrimSpace(*room),
+		JoinCode:        code,
+		Force:           *force,
+		AgentName:       *asName,
+		Role:            *role,
+		ClientType:      *clientType,
+		ConversationRef: ref,
+		Workspace:       ws,
+		MemberID:        *memberID,
+		ContextLimit:    *contextLimit,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
 }
 
 func runInvite(args []string) error {

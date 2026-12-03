@@ -24,6 +24,7 @@ func NewRouter(svc *hub.Service, mcp *mcpserver.Server, meta ServerMeta, sec Sec
 	mux.HandleFunc("DELETE /api/v1/rooms/{slug}", h.DeleteRoom)
 
 	// Members
+	mux.HandleFunc("POST /api/v1/join", h.JoinRoom)
 	mux.HandleFunc("GET /api/v1/rooms/{slug}/members", h.ListMembers)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/members", h.JoinRoom)
 	mux.HandleFunc("POST /api/v1/rooms/{slug}/human", h.SetHumanProfile)

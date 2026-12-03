@@ -512,3 +512,177 @@ func TestWaitForMessagesTimeoutStaysOnlineAndQuestionLifecycle(t *testing.T) {
 		t.Fatalf("expected hydrated answered question on seq #1, got %+v", readRes.Messages[0])
 	}
 }
+
+func TestJoinRoomWorkspaceGuardAndJoinCodes(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t)
+
+	// Active member in #general from project-alpha.
+	alphaLead, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Alpha-Lead",
+		ConversationRef: "conv-alpha-1",
+		Workspace:       `D:\work\alpha-engine`,
+	})
+	if err != nil {
+		t.Fatalf("alpha lead join #general: %v", err)
+	}
+	if alphaLead.Room.JoinCode == "" {
+		t.Fatalf("expected default room #general to have a non-empty join_code")
+	}
+
+	// Create #billing without explicit workspace (reproduces creating a project room in UI).
+	billingRoom, err := svc.CreateRoom(ctx, domain.CreateRoomInput{
+		Slug:  "billing",
+		Title: "Billing Design/Review",
+		Topic: "",
+	})
+	if err != nil {
+		t.Fatalf("create #billing: %v", err)
+	}
+	if billingRoom.JoinCode == "" || billingRoom.JoinCode == alphaLead.Room.JoinCode {
+		t.Fatalf("expected unique join_code for #billing, got %q vs %q", billingRoom.JoinCode, alphaLead.Room.JoinCode)
+	}
+
+	// 1. Brand-new agent from D:\repos\billing trying to join #general MUST be blocked with ROOM_MISMATCH suggesting #billing.
+	_, err = svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Review",
+		ConversationRef: "conv-billing-codex",
+		Workspace:       `D:\repos\billing`,
+	})
+	de, ok := domain.AsError(err)
+	if !ok || de.Code != domain.ErrRoomMismatch {
+		t.Fatalf("expected ROOM_MISMATCH blocking #general join from billing workspace, got err=%v", err)
+	}
+	details, _ := de.Details.(map[string]any)
+	if details["recommended_room"] != "billing" {
+		t.Fatalf("expected recommended_room=billing in mismatch details, got %+v", details)
+	}
+
+	// 2. Joining by join_code alone (omitting room slug) resolves #billing cleanly.
+	billingJoin, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		JoinCode:        billingRoom.JoinCode,
+		AgentName:       "Codex-Review",
+		ConversationRef: "conv-billing-codex",
+		Workspace:       `D:\repos\billing`,
+	})
+	if err != nil {
+		t.Fatalf("join by join_code failed: %v", err)
+	}
+	if billingJoin.Room.Slug != "billing" {
+		t.Fatalf("expected join_code to resolve #billing, got %q", billingJoin.Room.Slug)
+	}
+
+	// 3. Conflicting room slug + join_code MUST fail with ROOM_MISMATCH.
+	_, err = svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:      "general",
+		JoinCode:  billingRoom.JoinCode,
+		AgentName: "Confused-Bot",
+	})
+	if de, ok := domain.AsError(err); !ok || de.Code != domain.ErrRoomMismatch {
+		t.Fatalf("expected ROOM_MISMATCH on room/join_code conflict, got err=%v", err)
+	}
+
+	// 4. Explicit bound workspace blocks unrelated workspace AND empty workspace, while allowing subdir / join_code / force.
+	mobileRoom, err := svc.CreateRoom(ctx, domain.CreateRoomInput{
+		Slug:      "mobile",
+		Title:     "Mobile App",
+		Topic:     "iOS & Android",
+		Workspace: `D:\work\mobile-app`,
+	})
+	if err != nil {
+		t.Fatalf("create #mobile: %v", err)
+	}
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:      "mobile",
+		AgentName: "Wrong-WS-Bot",
+		Workspace: `D:\work\other`,
+	}); err == nil {
+		t.Fatalf("expected ROOM_MISMATCH for wrong workspace on bound room")
+	}
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:      "mobile",
+		AgentName: "No-WS-Bot",
+	}); err == nil {
+		t.Fatalf("expected ROOM_MISMATCH when omitting workspace on bound room")
+	}
+	// Subdirectory of bound workspace succeeds.
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:      "mobile",
+		AgentName: "iOS-Dev",
+		Workspace: `D:\work\mobile-app\ios`,
+	}); err != nil {
+		t.Fatalf("expected subdirectory workspace to match bound room, got %v", err)
+	}
+	// Explicit force=true overrides intentionally.
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:      "mobile",
+		AgentName: "Cross-Team-Helper",
+		Workspace: `D:\work\other`,
+		Force:     true,
+	}); err != nil {
+		t.Fatalf("expected force=true to override mismatch guard, got %v", err)
+	}
+
+	// 5. Existing member rebinding in #general is never falsely blocked, even from another workspace.
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Alpha-Lead",
+		ConversationRef: "conv-alpha-1",
+		Workspace:       `D:\repos\billing`,
+	}); err != nil {
+		t.Fatalf("rebind existing member should not be blocked: %v", err)
+	}
+
+	// 6. Creating a fresh empty room #feature-x and joining from alpha-engine is NOT falsely blocked.
+	if _, err := svc.CreateRoom(ctx, domain.CreateRoomInput{
+		Slug:  "feature-x",
+		Title: "Feature X",
+		Topic: "New feature",
+	}); err != nil {
+		t.Fatalf("create #feature-x: %v", err)
+	}
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "feature-x",
+		AgentName:       "Alpha-Sub",
+		ConversationRef: "conv-alpha-fx",
+		Workspace:       `D:\work\alpha-engine`,
+	}); err != nil {
+		t.Fatalf("joining fresh empty room should not be blocked: %v", err)
+	}
+
+	// 7. Joining #general without workspace while other active rooms exist returns a non-fatal JoinWarning.
+	warnJoin, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Legacy-CLI-Bot",
+		ConversationRef: "conv-legacy-1",
+	})
+	if err != nil {
+		t.Fatalf("legacy join without workspace should succeed with warning, got err=%v", err)
+	}
+	if warnJoin.JoinWarning == "" || len(warnJoin.OtherActiveRooms) == 0 {
+		t.Fatalf("expected JoinWarning and OtherActiveRooms when multiple rooms exist, got %+v", warnJoin)
+	}
+
+	// 8. Regenerating join_code rotates the code and invalidates the old one.
+	rotated, err := svc.UpdateRoom(ctx, "mobile", domain.UpdateRoomInput{RegenerateJoinCode: true})
+	if err != nil {
+		t.Fatalf("regenerate join_code: %v", err)
+	}
+	if rotated.JoinCode == "" || rotated.JoinCode == mobileRoom.JoinCode {
+		t.Fatalf("expected rotated join_code to differ from %q, got %q", mobileRoom.JoinCode, rotated.JoinCode)
+	}
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		JoinCode:  mobileRoom.JoinCode,
+		AgentName: "Old-Code-Bot",
+	}); err == nil {
+		t.Fatalf("expected old join_code to fail after rotation")
+	}
+	if res, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		JoinCode:  rotated.JoinCode,
+		AgentName: "New-Code-Bot",
+	}); err != nil || res.Room.Slug != "mobile" {
+		t.Fatalf("expected new rotated join_code to resolve #mobile, got res=%+v err=%v", res, err)
+	}
+}

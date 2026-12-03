@@ -180,6 +180,14 @@ func (s *Service) ListRooms(ctx context.Context, includeArchived bool) ([]domain
 	return s.store.ListRooms(ctx, includeArchived)
 }
 
+func (s *Service) ListRoomsWithMatch(ctx context.Context, includeArchived bool, callerWorkspace string) (domain.ListRoomsResult, error) {
+	rooms, err := s.store.ListRooms(ctx, includeArchived)
+	if err != nil {
+		return domain.ListRoomsResult{}, err
+	}
+	return domain.MatchRoomsForWorkspace(rooms, callerWorkspace), nil
+}
+
 func (s *Service) GetRoom(ctx context.Context, slug string) (domain.Room, error) {
 	return s.store.GetRoom(ctx, slug)
 }
@@ -222,11 +230,185 @@ func (s *Service) DeleteRoom(ctx context.Context, slug string) error {
 
 // --- Members & Presence ---
 
+func summarizeRooms(rooms []domain.Room, excludeSlug string) []domain.RoomSummary {
+	out := make([]domain.RoomSummary, 0, len(rooms))
+	for _, r := range rooms {
+		if r.Slug == excludeSlug {
+			continue
+		}
+		out = append(out, domain.RoomSummary{
+			Slug:       r.Slug,
+			Title:      r.Title,
+			Workspace:  r.Workspace,
+			Workspaces: r.Workspaces,
+		})
+	}
+	return out
+}
+
 func (s *Service) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.JoinRoomResult, error) {
+	verifiedByCode := false
+	if strings.TrimSpace(in.JoinCode) != "" {
+		codeRoom, err := s.store.GetRoomByJoinCode(ctx, in.JoinCode)
+		if err != nil {
+			return domain.JoinRoomResult{}, err
+		}
+		if strings.TrimSpace(in.Room) != "" {
+			normSlug, err := domain.ValidateSlug(in.Room)
+			if err != nil {
+				return domain.JoinRoomResult{}, err
+			}
+			if normSlug != codeRoom.Slug {
+				de := domain.NewError(
+					domain.ErrRoomMismatch,
+					fmt.Sprintf("join_code %s belongs to #%s (%s), not #%s", codeRoom.JoinCode, codeRoom.Slug, codeRoom.Title, normSlug),
+					fmt.Sprintf("Call join_room(room=%q, join_code=%q, ...) to enter the room matching this join code.", codeRoom.Slug, codeRoom.JoinCode),
+				)
+				de.Details = map[string]any{
+					"target_room":    normSlug,
+					"resolved_room":  codeRoom.Slug,
+					"resolved_title": codeRoom.Title,
+					"join_code":      codeRoom.JoinCode,
+				}
+				return domain.JoinRoomResult{}, de
+			}
+		} else {
+			in.Room = codeRoom.Slug
+		}
+		verifiedByCode = true
+	}
+
+	if strings.TrimSpace(in.Room) == "" {
+		return domain.JoinRoomResult{}, domain.NewError(
+			domain.ErrInvalidArgument,
+			"room or join_code is required",
+			"Call list_rooms(workspace=...) first to find the matching room, or pass join_code from the Web UI.",
+		)
+	}
+
+	targetRoom, err := s.store.GetRoom(ctx, in.Room)
+	if err != nil {
+		return domain.JoinRoomResult{}, err
+	}
+	in.Room = targetRoom.Slug
+
+	var (
+		joinWarning      string
+		otherActiveRooms []domain.RoomSummary
+	)
+
+	if !in.IsHuman && !in.Force && !verifiedByCode {
+		rebinding, rErr := s.store.HasRebindableMember(ctx, targetRoom.Slug, in)
+		if rErr != nil {
+			return domain.JoinRoomResult{}, rErr
+		}
+		if !rebinding {
+			activeRooms, lErr := s.store.ListRooms(ctx, false)
+			if lErr != nil {
+				return domain.JoinRoomResult{}, lErr
+			}
+			callerWS := strings.TrimSpace(in.Workspace)
+			targetScore, _ := domain.ScoreRoomForWorkspace(targetRoom, callerWS)
+			matchRes := domain.MatchRoomsForWorkspace(activeRooms, callerWS)
+			allSummaries := summarizeRooms(activeRooms, "")
+			otherSummaries := summarizeRooms(activeRooms, targetRoom.Slug)
+
+			var recRoom *domain.Room
+			if matchRes.RecommendedRoom != "" && matchRes.RecommendedRoom != targetRoom.Slug {
+				for i := range activeRooms {
+					if activeRooms[i].Slug == matchRes.RecommendedRoom {
+						recRoom = &activeRooms[i]
+						break
+					}
+				}
+			}
+
+			// Guard A: target room has an explicit bound workspace.
+			if strings.TrimSpace(targetRoom.Workspace) != "" {
+				if callerWS == "" {
+					de := domain.NewError(
+						domain.ErrRoomMismatch,
+						fmt.Sprintf("room #%s (%s) is bound to workspace %q; pass your workspace path or join_code to enter", targetRoom.Slug, targetRoom.Title, targetRoom.Workspace),
+						fmt.Sprintf("Pass workspace=%q, pass the room's join_code, or set force=true if you intentionally want to join #%s from another workspace.", targetRoom.Workspace, targetRoom.Slug),
+					)
+					de.Details = map[string]any{
+						"target_room":      targetRoom.Slug,
+						"target_title":     targetRoom.Title,
+						"target_workspace": targetRoom.Workspace,
+						"active_rooms":     allSummaries,
+					}
+					return domain.JoinRoomResult{}, de
+				}
+				if !domain.WorkspaceMatches(targetRoom.Workspace, callerWS) {
+					hint := fmt.Sprintf("Pass the room's join_code or force=true if you intentionally want #%s from workspace %q.", targetRoom.Slug, callerWS)
+					if recRoom != nil {
+						hint = fmt.Sprintf("Call join_room(room=%q, workspace=%q, ...) to join matching room #%s (%s), or pass join_code / force=true to override.", recRoom.Slug, callerWS, recRoom.Slug, recRoom.Title)
+					}
+					de := domain.NewError(
+						domain.ErrRoomMismatch,
+						fmt.Sprintf("workspace %q does not match #%s (%s, bound to %q)", callerWS, targetRoom.Slug, targetRoom.Title, targetRoom.Workspace),
+						hint,
+					)
+					details := map[string]any{
+						"target_room":      targetRoom.Slug,
+						"target_title":     targetRoom.Title,
+						"target_workspace": targetRoom.Workspace,
+						"caller_workspace": callerWS,
+						"active_rooms":     allSummaries,
+					}
+					if recRoom != nil {
+						details["recommended_room"] = recRoom.Slug
+						details["recommended_title"] = recRoom.Title
+						details["match_reason"] = matchRes.MatchReason
+					}
+					de.Details = details
+					return domain.JoinRoomResult{}, de
+				}
+			}
+
+			// Guard B: caller's workspace strongly matches a different active room while target room does not.
+			if callerWS != "" && targetScore == 0 && recRoom != nil {
+				recScore, recReason := domain.ScoreRoomForWorkspace(*recRoom, callerWS)
+				if recScore >= 90 || (recScore >= 50 && (targetRoom.Slug == domain.DefaultRoomSlug || len(targetRoom.Workspaces) > 0)) {
+					de := domain.NewError(
+						domain.ErrRoomMismatch,
+						fmt.Sprintf("wrong room? workspace %q matches #%s (%s) via %s, not #%s (%s)", callerWS, recRoom.Slug, recRoom.Title, recReason, targetRoom.Slug, targetRoom.Title),
+						fmt.Sprintf("Call join_room(room=%q, workspace=%q, ...) to join the matching room, or pass join_code / force=true if you intentionally want #%s.", recRoom.Slug, callerWS, targetRoom.Slug),
+					)
+					de.Details = map[string]any{
+						"target_room":       targetRoom.Slug,
+						"target_title":      targetRoom.Title,
+						"caller_workspace":  callerWS,
+						"recommended_room":  recRoom.Slug,
+						"recommended_title": recRoom.Title,
+						"match_reason":      recReason,
+						"active_rooms":      allSummaries,
+					}
+					return domain.JoinRoomResult{}, de
+				}
+			}
+
+			// Guard C: soft warning when entering #general as a brand-new member while other active rooms exist and workspace did not match #general.
+			if targetRoom.Slug == domain.DefaultRoomSlug && len(otherSummaries) > 0 && targetScore == 0 {
+				otherNames := make([]string, 0, len(otherSummaries))
+				for _, o := range otherSummaries {
+					otherNames = append(otherNames, fmt.Sprintf("#%s (%s)", o.Slug, o.Title))
+				}
+				joinWarning = fmt.Sprintf(
+					"Multiple active rooms exist (%s). Verify you intended #%s (%s) before introducing yourself; pass workspace or join_code on join_room to avoid entering the wrong room.",
+					strings.Join(otherNames, ", "), targetRoom.Slug, targetRoom.Title,
+				)
+				otherActiveRooms = otherSummaries
+			}
+		}
+	}
+
 	res, err := s.store.JoinRoom(ctx, in)
 	if err != nil {
 		return domain.JoinRoomResult{}, err
 	}
+	res.JoinWarning = joinWarning
+	res.OtherActiveRooms = otherActiveRooms
 	s.emit("member.joined", res.Room.Slug, res.Member)
 	s.emit("room.updated", res.Room.Slug, res.Room)
 	return res, nil

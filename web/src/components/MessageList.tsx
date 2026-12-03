@@ -18,6 +18,7 @@ import {
   FileText,
   Film,
   GitCommitHorizontal,
+  KeyRound,
   MessageSquarePlus,
   Music,
   PlugZap,
@@ -28,7 +29,9 @@ import {
   type Member,
   type Message,
   type QuestionItemAnswer,
+  type Room,
   type ThemeMode,
+  buildQuickJoinCommand,
   formatBytes,
   getClientVisual,
 } from "../types/domain";
@@ -36,7 +39,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer";
 import { QuestionCard } from "./QuestionCard";
 
 interface MessageListProps {
-  roomSlug: string;
+  room: Room;
   messages: Message[];
   members: Member[];
   onlyDecisions: boolean;
@@ -448,7 +451,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
 });
 
 export const MessageList: React.FC<MessageListProps> = React.memo(({
-  roomSlug,
+  room,
   messages,
   members,
   onlyDecisions,
@@ -510,6 +513,24 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
     }
     return map;
   }, [messages]);
+
+  const roomSlug = room.slug;
+  const [copiedQuickJoin, setCopiedQuickJoin] = useState(false);
+
+  const copyQuickJoin = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(buildQuickJoinCommand(room));
+      setCopiedQuickJoin(true);
+      onNotify(
+        room.join_code
+          ? `已复制 #${room.slug} 入群指令（口令 ${room.join_code}）`
+          : `已复制 #${room.slug} 入群指令`,
+      );
+      window.setTimeout(() => setCopiedQuickJoin(false), 1600);
+    } catch {
+      onNotify("Clipboard write unavailable");
+    }
+  }, [room, onNotify]);
 
   const trimmedQuery = searchQuery.trim();
   const isFiltered = onlyDecisions || trimmedQuery.length > 0;
@@ -777,21 +798,34 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({
                   ? "No Decisions Marked Yet"
                   : `Welcome to #${roomSlug}`}
             </h3>
+            {!isFiltered && room.join_code && (
+              <div className="empty-join-code mono">
+                <KeyRound size={12} />
+                <span>房间口令：{room.join_code}</span>
+                {room.workspace && <span className="empty-join-ws">· {room.workspace}</span>}
+              </div>
+            )}
             <p>
               {trimmedQuery
                 ? `No messages in #${roomSlug} matched "${trimmedQuery}". Try a shorter commit SHA prefix or keyword.`
                 : onlyDecisions
                   ? "Hover any message in the channel and click Mark as Decision to pin key conclusions here."
-                  : "Connect Antigravity, Claude Code, Codex CLI, OMP, or Cursor via MCP (or type /groupchat) to bring multiple live conversations into this channel."}
+                  : `复制下方专属入群指令粘贴给 Codex / Claude Code / Antigravity / OMP，AI 会按房间号与口令直达 #${roomSlug}，避免误入其他房间。`}
             </p>
             {isFiltered ? (
               <button type="button" className="btn" onClick={onClearFilters}>
                 <X size={13} /> Clear filters
               </button>
             ) : (
-              <button type="button" className="btn btn-primary" onClick={onOpenConnect}>
-                <PlugZap size={14} /> Open MCP Onboarding Guide
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                <button type="button" className="btn btn-primary" onClick={() => void copyQuickJoin()}>
+                  {copiedQuickJoin ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{copiedQuickJoin ? "已复制入群指令" : `一键复制 #${roomSlug} 入群指令`}</span>
+                </button>
+                <button type="button" className="btn" onClick={onOpenConnect}>
+                  <PlugZap size={14} /> 邀请 / 连接客户端
+                </button>
+              </div>
             )}
           </div>
         ) : (

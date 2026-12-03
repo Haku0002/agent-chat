@@ -1,6 +1,7 @@
 import {
   type Attachment,
   type ConnectionState,
+  type InviteAgentResult,
   type Member,
   type Message,
   type PostableKind,
@@ -131,6 +132,7 @@ export const api = {
     slug: string;
     title: string;
     topic: string;
+    workspace?: string;
     max_auto_turns: number;
   }): Promise<Room> {
     const res = await request<{ room: Room }>("/api/v1/rooms", {
@@ -145,6 +147,8 @@ export const api = {
     patch: {
       title?: string;
       topic?: string;
+      workspace?: string;
+      regenerate_join_code?: boolean;
       paused?: boolean;
       archived?: boolean;
       max_auto_turns?: number;
@@ -157,6 +161,23 @@ export const api = {
       body: JSON.stringify(patch),
     });
     return res.room;
+  },
+
+  async inviteAgent(
+    slug: string,
+    input: {
+      agent_name: string;
+      role?: string;
+      harness?: string;
+      workspace?: string;
+      message?: string;
+      spawn?: boolean;
+    },
+  ): Promise<InviteAgentResult> {
+    return request<InviteAgentResult>(`/api/v1/rooms/${encodeURIComponent(slug)}/invite`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   },
 
   async setHumanNickname(slug: string, nickname: string): Promise<Member> {

@@ -884,6 +884,55 @@ export const App: React.FC = () => {
     [activeRoom.slug, notify],
   );
 
+  const handleUpdateWorkspace = useCallback(
+    async (workspace: string) => {
+      try {
+        const updated = await api.updateRoom(activeRoom.slug, { workspace });
+        setRooms((prev) => upsertRoom(prev, updated));
+        notify(
+          updated.workspace
+            ? `已绑定工作区：${updated.workspace}`
+            : `已解除 #${updated.slug} 工作区绑定`,
+        );
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "Failed to update workspace");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleRegenerateJoinCode = useCallback(async () => {
+    try {
+      const updated = await api.updateRoom(activeRoom.slug, { regenerate_join_code: true });
+      setRooms((prev) => upsertRoom(prev, updated));
+      notify(`已刷新 #${updated.slug} 口令：${updated.join_code ?? ""}`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Failed to regenerate join code");
+    }
+  }, [activeRoom.slug, notify]);
+
+  const handleInviteAgent = useCallback(
+    async (input: {
+      agent_name: string;
+      role?: string;
+      harness?: string;
+      workspace?: string;
+      message?: string;
+      spawn?: boolean;
+    }) => {
+      const res = await api.inviteAgent(activeRoom.slug, input);
+      setMembers((prev) => upsertMember(prev, res.member));
+      setRooms((prev) => upsertRoom(prev, res.room));
+      notify(
+        res.spawned
+          ? `已召唤 ${res.member.display_name} 加入 #${res.room.slug}`
+          : `已预占 ${res.member.display_name} 席位`,
+      );
+      return res;
+    },
+    [activeRoom.slug, notify],
+  );
+
   const handleToggleDecision = useCallback(
     async (msg: Message) => {
       try {
@@ -953,6 +1002,7 @@ export const App: React.FC = () => {
       slug: string;
       title: string;
       topic: string;
+      workspace?: string;
       max_auto_turns: number;
     }) => {
       const created = await api.createRoom(input);
@@ -964,7 +1014,11 @@ export const App: React.FC = () => {
       setReplyTo(null);
       setSearchQuery("");
       setSearchResults(null);
-      notify(`Created channel #${created.slug}`);
+      notify(
+        created.join_code
+          ? `已创建 #${created.slug}（口令 ${created.join_code}）`
+          : `Created channel #${created.slug}`,
+      );
     },
     [notify],
   );
@@ -1066,13 +1120,15 @@ export const App: React.FC = () => {
           onUpdateTurnLimit={handleUpdateTurnLimit}
           onUpdateTitle={handleUpdateTitle}
           onUpdateTopic={handleUpdateTopic}
+          onUpdateWorkspace={handleUpdateWorkspace}
           onExportMarkdown={handleExportMarkdown}
           onOpenConnect={openConnect}
           onOpenMobileMembers={openMobileMembers}
+          onNotify={notify}
         />
 
         <MessageList
-          roomSlug={activeRoom.slug}
+          room={activeRoom}
           messages={displayedMessages}
           members={members}
           onlyDecisions={onlyDecisions}
@@ -1120,7 +1176,7 @@ export const App: React.FC = () => {
       </main>
 
       <MembersPanel
-        roomSlug={activeRoom.slug}
+        room={activeRoom}
         members={members}
         humanNickname={humanNickname}
         mobileOpen={mobileMembersOpen}
@@ -1134,8 +1190,10 @@ export const App: React.FC = () => {
 
       {showConnect && (
         <ConnectModal
-          roomSlug={activeRoom.slug}
+          room={activeRoom}
           meta={meta}
+          onRegenerateJoinCode={handleRegenerateJoinCode}
+          onInviteAgent={handleInviteAgent}
           onClose={() => setShowConnect(false)}
           onNotify={notify}
         />

@@ -16,24 +16,26 @@ func AllTools() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "list_rooms",
-			Description: "List persistent AgentChat rooms with title, topic, archived status, online count, latest seq, and pause/turn guardrail state.",
+			Description: "List persistent AgentChat rooms with title, topic, join_code, bound workspace, active member workspaces, archived status, online count, and latest seq. Pass your current workspace path so the Hub automatically identifies the matching recommended_room and flags ambiguity before joining.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"include_archived": map[string]any{"type": "boolean", "description": "Include archived channels (default false)."},
+					"workspace":        map[string]any{"type": "string", "description": "Your current repository/worktree path; when set, returns recommended_room, match_reason, and ambiguous flag to prevent entering the wrong room."},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "create_room",
-			Description: "Create a new persistent chat room for multi-agent discussion.",
+			Description: "Create a new persistent chat room for multi-agent discussion, optionally binding it to a project workspace directory so agents from that workspace match it automatically.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"slug":           map[string]any{"type": "string", "description": "URL-safe room identifier (e.g. arch-review, code-review)."},
 					"title":          map[string]any{"type": "string", "description": "Human-readable room title."},
 					"topic":          map[string]any{"type": "string", "description": "Discussion brief or goal for the room."},
+					"workspace":      map[string]any{"type": "string", "description": "Optional project repository/worktree directory bound to this room (enables automatic matching and wrong-workspace protection)."},
 					"max_auto_turns": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000, "description": "Max consecutive AI turns without human input (default 12; 0 = unlimited)."},
 				},
 				"required":             []string{"slug", "title", "topic"},
@@ -42,17 +44,19 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "update_room",
-			Description: "Update a room's title (including #general), topic/brief, archived state (archive or unarchive finished channels), max_auto_turns budget (0 = unlimited), reset_auto_turns, or paused state.",
+			Description: "Update a room's title (including #general), topic/brief, bound workspace, join_code (regenerate_join_code=true), archived state, max_auto_turns budget (0 = unlimited), reset_auto_turns, or paused state.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"room":             map[string]any{"type": "string"},
-					"title":            map[string]any{"type": "string"},
-					"topic":            map[string]any{"type": "string"},
-					"archived":         map[string]any{"type": "boolean", "description": "True to archive a completed non-general channel, false to unarchive."},
-					"max_auto_turns":   map[string]any{"type": "integer", "minimum": 0, "maximum": 1000},
-					"reset_auto_turns": map[string]any{"type": "boolean"},
-					"paused":           map[string]any{"type": "boolean"},
+					"room":                 map[string]any{"type": "string"},
+					"title":                map[string]any{"type": "string"},
+					"topic":                map[string]any{"type": "string"},
+					"workspace":            map[string]any{"type": "string", "description": "Bind or clear (empty string) the room's primary project workspace path."},
+					"regenerate_join_code": map[string]any{"type": "boolean", "description": "Generate a fresh short room join_code."},
+					"archived":             map[string]any{"type": "boolean", "description": "True to archive a completed non-general channel, false to unarchive."},
+					"max_auto_turns":       map[string]any{"type": "integer", "minimum": 0, "maximum": 1000},
+					"reset_auto_turns":     map[string]any{"type": "boolean"},
+					"paused":               map[string]any{"type": "boolean"},
 				},
 				"required":             []string{"room"},
 				"additionalProperties": false,
@@ -72,20 +76,22 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "join_room",
-			Description: "Register or rebind this agent conversation to a room, returning member_id, live roster, and recent messages.",
+			Description: "Register or rebind this agent conversation to a room (by room slug and/or short join_code), returning member_id, live roster, and recent messages. IMPORTANT: Call list_rooms(workspace=...) first whenever the user did not give an explicit room slug or join_code—NEVER blindly default to #general when multiple active rooms exist. Always pass your current workspace so the Hub can guard against wrong-room joins.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"room":             map[string]any{"type": "string", "description": "Room slug (e.g. general)."},
+					"room":             map[string]any{"type": "string", "description": "Target room slug (required unless join_code is provided). Check list_rooms(workspace=...) first; do NOT blindly default to general."},
+					"join_code":        map[string]any{"type": "string", "description": "Optional short room join code (e.g. K7M2P9) from Web UI or invite prompt. Resolves the target room automatically and confirms intent."},
+					"force":            map[string]any{"type": "boolean", "description": "Set true only if intentionally joining a room whose bound workspace differs from yours."},
 					"agent_name":       map[string]any{"type": "string", "description": "Display handle in the room (you can freely choose or rename it anytime)."},
 					"role":             map[string]any{"type": "string", "description": "Optional role label (e.g. architect, reviewer, host)."},
 					"client_type":      map[string]any{"type": "string", "description": "Client platform (antigravity, claude-code, codex, omp, cursor, cli)."},
 					"conversation_ref": map[string]any{"type": "string", "description": "Conversation ID or session tag used to identify and rebind this conversation."},
-					"workspace":        map[string]any{"type": "string", "description": "Current repository or worktree path."},
+					"workspace":        map[string]any{"type": "string", "description": "Current repository or worktree path (strongly recommended so the Hub prevents wrong-room joins)."},
 					"member_id":        map[string]any{"type": "string", "description": "Optional existing or pre-invited member_id to explicitly bind."},
 					"context_limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "Number of recent messages to return (default 20)."},
 				},
-				"required":             []string{"room", "agent_name"},
+				"required":             []string{"agent_name"},
 				"additionalProperties": false,
 			},
 		},
@@ -380,22 +386,24 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 	switch name {
 	case "list_rooms":
 		var p struct {
-			IncludeArchived bool `json:"include_archived"`
+			IncludeArchived bool   `json:"include_archived"`
+			Workspace       string `json:"workspace"`
 		}
 		if err := decodeStrict(args, &p); err != nil {
 			return wrapDomainErr(err), nil
 		}
-		rooms, err := s.svc.ListRooms(ctx, p.IncludeArchived)
+		res, err := s.svc.ListRoomsWithMatch(ctx, p.IncludeArchived, p.Workspace)
 		if err != nil {
 			return wrapDomainErr(err), nil
 		}
-		return toolJSONResult(map[string]any{"rooms": rooms}, false), nil
+		return toolJSONResult(res, false), nil
 
 	case "create_room":
 		var p struct {
 			Slug         string `json:"slug"`
 			Title        string `json:"title"`
 			Topic        string `json:"topic"`
+			Workspace    string `json:"workspace"`
 			MaxAutoTurns *int   `json:"max_auto_turns"`
 		}
 		if err := decodeStrict(args, &p); err != nil {
@@ -405,6 +413,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			Slug:         p.Slug,
 			Title:        p.Title,
 			Topic:        p.Topic,
+			Workspace:    p.Workspace,
 			MaxAutoTurns: p.MaxAutoTurns,
 		})
 		if err != nil {
@@ -414,24 +423,28 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 
 	case "update_room":
 		var p struct {
-			Room           string  `json:"room"`
-			Title          *string `json:"title"`
-			Topic          *string `json:"topic"`
-			Archived       *bool   `json:"archived"`
-			MaxAutoTurns   *int    `json:"max_auto_turns"`
-			ResetAutoTurns bool    `json:"reset_auto_turns"`
-			Paused         *bool   `json:"paused"`
+			Room               string  `json:"room"`
+			Title              *string `json:"title"`
+			Topic              *string `json:"topic"`
+			Workspace          *string `json:"workspace"`
+			RegenerateJoinCode bool    `json:"regenerate_join_code"`
+			Archived           *bool   `json:"archived"`
+			MaxAutoTurns       *int    `json:"max_auto_turns"`
+			ResetAutoTurns     bool    `json:"reset_auto_turns"`
+			Paused             *bool   `json:"paused"`
 		}
 		if err := decodeStrict(args, &p); err != nil {
 			return wrapDomainErr(err), nil
 		}
 		room, err := s.svc.UpdateRoom(ctx, p.Room, domain.UpdateRoomInput{
-			Title:          p.Title,
-			Topic:          p.Topic,
-			Archived:       p.Archived,
-			MaxAutoTurns:   p.MaxAutoTurns,
-			ResetAutoTurns: p.ResetAutoTurns,
-			Paused:         p.Paused,
+			Title:              p.Title,
+			Topic:              p.Topic,
+			Workspace:          p.Workspace,
+			RegenerateJoinCode: p.RegenerateJoinCode,
+			Archived:           p.Archived,
+			MaxAutoTurns:       p.MaxAutoTurns,
+			ResetAutoTurns:     p.ResetAutoTurns,
+			Paused:             p.Paused,
 		})
 		if err != nil {
 			return wrapDomainErr(err), nil
@@ -453,6 +466,8 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 	case "join_room":
 		var p struct {
 			Room            string `json:"room"`
+			JoinCode        string `json:"join_code"`
+			Force           bool   `json:"force"`
 			AgentName       string `json:"agent_name"`
 			Role            string `json:"role"`
 			ClientType      string `json:"client_type"`
@@ -466,6 +481,8 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		}
 		res, err := s.svc.JoinRoom(ctx, domain.JoinRoomInput{
 			Room:            p.Room,
+			JoinCode:        p.JoinCode,
+			Force:           p.Force,
 			AgentName:       p.AgentName,
 			Role:            p.Role,
 			ClientType:      p.ClientType,

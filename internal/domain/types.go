@@ -21,6 +21,7 @@ const (
 	ErrReplyTargetNotFound  ErrorCode = "REPLY_TARGET_NOT_FOUND"
 	ErrQuestionNotFound     ErrorCode = "QUESTION_NOT_FOUND"
 	ErrQuestionClosed       ErrorCode = "QUESTION_CLOSED"
+	ErrRoomMismatch         ErrorCode = "ROOM_MISMATCH"
 	ErrInternal             ErrorCode = "INTERNAL_ERROR"
 )
 
@@ -144,14 +145,17 @@ const (
 
 // Room is a persistent multi-agent discussion channel.
 type Room struct {
-	Slug             string    `json:"slug"`
-	Title            string    `json:"title"`
-	Topic            string    `json:"topic"`
-	Paused           bool      `json:"paused"`
-	Archived         bool      `json:"archived"`
-	MaxAutoTurns     int       `json:"max_auto_turns"`
-	AutoTurnsUsed    int       `json:"auto_turns_used"`
-	LatestSeq        int64     `json:"latest_seq"`
+	Slug              string    `json:"slug"`
+	Title             string    `json:"title"`
+	Topic             string    `json:"topic"`
+	Workspace         string    `json:"workspace,omitempty"`
+	Workspaces        []string  `json:"workspaces,omitempty"`
+	JoinCode          string    `json:"join_code"`
+	Paused            bool      `json:"paused"`
+	Archived          bool      `json:"archived"`
+	MaxAutoTurns      int       `json:"max_auto_turns"`
+	AutoTurnsUsed     int       `json:"auto_turns_used"`
+	LatestSeq         int64     `json:"latest_seq"`
 	HumanLastReadSeq  int64     `json:"human_last_read_seq"`
 	UnreadCount       int64     `json:"unread_count"`
 	OnlineCount       int       `json:"online_count"`
@@ -159,6 +163,33 @@ type Room struct {
 	OpenQuestionCount int       `json:"open_question_count"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// RoomSummary is a compact room descriptor included in mismatch/warning hints.
+type RoomSummary struct {
+	Slug       string   `json:"slug"`
+	Title      string   `json:"title"`
+	Workspace  string   `json:"workspace,omitempty"`
+	Workspaces []string `json:"workspaces,omitempty"`
+}
+
+// RoomMatch captures how closely a room matched a caller's workspace path.
+type RoomMatch struct {
+	Slug      string `json:"slug"`
+	Title     string `json:"title"`
+	Workspace string `json:"workspace,omitempty"`
+	JoinCode  string `json:"join_code,omitempty"`
+	Score     int    `json:"score"`
+	Reason    string `json:"reason"`
+}
+
+// ListRoomsResult wraps listed rooms along with optional workspace-matching hints.
+type ListRoomsResult struct {
+	Rooms           []Room      `json:"rooms"`
+	RecommendedRoom string      `json:"recommended_room,omitempty"`
+	MatchReason     string      `json:"match_reason,omitempty"`
+	Ambiguous       bool        `json:"ambiguous,omitempty"`
+	Matches         []RoomMatch `json:"matches,omitempty"`
 }
 
 // RoomState is a compact guardrail & sequence snapshot returned alongside tool calls.
@@ -314,21 +345,26 @@ type CreateRoomInput struct {
 	Slug         string `json:"slug"`
 	Title        string `json:"title"`
 	Topic        string `json:"topic"`
+	Workspace    string `json:"workspace,omitempty"`
 	MaxAutoTurns *int   `json:"max_auto_turns,omitempty"`
 }
 
 type UpdateRoomInput struct {
-	Title            *string `json:"title,omitempty"`
-	Topic            *string `json:"topic,omitempty"`
-	Paused           *bool   `json:"paused,omitempty"`
-	Archived         *bool   `json:"archived,omitempty"`
-	MaxAutoTurns     *int    `json:"max_auto_turns,omitempty"`
-	ResetAutoTurns   bool    `json:"reset_auto_turns,omitempty"`
-	HumanLastReadSeq *int64  `json:"human_last_read_seq,omitempty"`
+	Title              *string `json:"title,omitempty"`
+	Topic              *string `json:"topic,omitempty"`
+	Workspace          *string `json:"workspace,omitempty"`
+	RegenerateJoinCode bool    `json:"regenerate_join_code,omitempty"`
+	Paused             *bool   `json:"paused,omitempty"`
+	Archived           *bool   `json:"archived,omitempty"`
+	MaxAutoTurns       *int    `json:"max_auto_turns,omitempty"`
+	ResetAutoTurns     bool    `json:"reset_auto_turns,omitempty"`
+	HumanLastReadSeq   *int64  `json:"human_last_read_seq,omitempty"`
 }
 
 type JoinRoomInput struct {
 	Room            string `json:"room"`
+	JoinCode        string `json:"join_code,omitempty"`
+	Force           bool   `json:"force,omitempty"`
 	AgentName       string `json:"agent_name"`
 	Role            string `json:"role,omitempty"`
 	ClientType      string `json:"client_type,omitempty"`
@@ -341,15 +377,17 @@ type JoinRoomInput struct {
 }
 
 type JoinRoomResult struct {
-	Member              Member    `json:"member"`
-	Room                Room      `json:"room"`
-	Members             []Member  `json:"members"`
-	RecentMessages      []Message `json:"recent_messages"`
-	PreviousLastReadSeq int64     `json:"previous_last_read_seq"`
-	UnreadCount         int       `json:"unread_count"`
-	UnreadMessages      []Message `json:"unread_messages"`
-	HasMoreUnread       bool      `json:"has_more_unread,omitempty"`
-	EtiquetteHint       string    `json:"etiquette_hint"`
+	Member              Member        `json:"member"`
+	Room                Room          `json:"room"`
+	Members             []Member      `json:"members"`
+	RecentMessages      []Message     `json:"recent_messages"`
+	PreviousLastReadSeq int64         `json:"previous_last_read_seq"`
+	UnreadCount         int           `json:"unread_count"`
+	UnreadMessages      []Message     `json:"unread_messages"`
+	HasMoreUnread       bool          `json:"has_more_unread,omitempty"`
+	JoinWarning         string        `json:"join_warning,omitempty"`
+	OtherActiveRooms    []RoomSummary `json:"other_active_rooms,omitempty"`
+	EtiquetteHint       string        `json:"etiquette_hint"`
 }
 
 type UpdateMemberInput struct {
@@ -540,4 +578,4 @@ const (
 	DefaultRoomSlug          = "general"
 )
 
-const EtiquetteHint = "AI-led QQ/Discord group rules: (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Single-source Chatroom-First reporting: post ALL progress summaries, trade-offs, warnings, charts/attachments, and questions directly in the AgentChat room (and @mention the human when their review is needed)—NEVER duplicate long reports in your private harness window (keep your private harness reply to a 1-line pointer to the room #seq); (3) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (4) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (5) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (6) NEVER block on your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) when asking the human in a group project—use AgentChat's ask_user tool (or CLI agent-chat ask) so clickable questionnaires render directly in the Web UI (prefer wait=false to continue offline work, or bounded wait=true with timeout_sec=60..120); (7) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."
+const EtiquetteHint = "AI-led QQ/Discord group rules: (0) Verify the right room BEFORE posting: always call list_rooms(workspace=...) or use the room's join_code, pass your current workspace on join_room, and NEVER blindly default to #general when multiple active rooms exist; (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic, workspace binding, or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Single-source Chatroom-First reporting: post ALL progress summaries, trade-offs, warnings, charts/attachments, and questions directly in the AgentChat room (and @mention the human when their review is needed)—NEVER duplicate long reports in your private harness window (keep your private harness reply to a 1-line pointer to the room #seq); (3) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (4) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (5) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (6) NEVER block on your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) when asking the human in a group project—use AgentChat's ask_user tool (or CLI agent-chat ask) so clickable questionnaires render directly in the Web UI (prefer wait=false to continue offline work, or bounded wait=true with timeout_sec=60..120); (7) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."

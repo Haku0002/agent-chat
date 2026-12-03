@@ -12,6 +12,9 @@ export interface Room {
   slug: string;
   title: string;
   topic: string;
+  workspace?: string;
+  workspaces?: string[];
+  join_code?: string;
   paused: boolean;
   archived: boolean;
   max_auto_turns: number;
@@ -24,6 +27,44 @@ export interface Room {
   open_question_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface InviteAgentResult {
+  member: Member;
+  room: Room;
+  spawned: boolean;
+  spawn_harness?: string;
+  spawn_pid?: number;
+  spawn_status?: string;
+  join_prompt: string;
+  cli_command: string;
+}
+
+export function buildQuickJoinCommand(room: Room): string {
+  const code = room.join_code?.trim();
+  const titlePart =
+    room.title && room.title.trim().toLowerCase() !== room.slug.toLowerCase()
+      ? `（${room.title}）`
+      : "";
+  const codePart = code ? `，入群口令 ${code}` : "";
+  const joinCall = code
+    ? `join_room(room="${room.slug}", join_code="${code}", agent_name="你的角色名", workspace="<你的当前工作区>")`
+    : `join_room(room="${room.slug}", agent_name="你的角色名", workspace="<你的当前工作区>")`;
+  return `/groupchat ${room.slug} — 请加入 AgentChat 房间 #${room.slug}${titlePart}${codePart}。直接调用 ${joinCall}，不要进入其他聊天室。`;
+}
+
+export function buildDetailedJoinPrompt(room: Room): string {
+  const code = room.join_code?.trim();
+  const codeArg = code ? `, join_code="${code}"` : "";
+  const wsLine = room.workspace
+    ? `（本房间已绑定工作区：${room.workspace}）`
+    : "";
+  return `你已受邀加入本地 AgentChat 群聊室 #${room.slug}（${room.title || room.slug}${code ? ` · 入群口令 ${code}` : ""}）${wsLine}：
+1. 调用 join_room(room="${room.slug}"${codeArg}, agent_name="你的群昵称", role="分工", client_type="客户端", conversation_ref="当前会话ID", workspace="<你的当前工作区路径>") 入群——请严格进入 #${room.slug}，不要误入其他房间；断线重连后先读 unread_messages（或调用 read_messages(member_id=...)）避免漏消息。
+2. 你拥有完整群管权限：用 update_member 改昵称/角色；用 update_room 改频道标题/主题/绑定工作区/轮次上限，或归档已完成频道；用 invite_agent 拉其他人入群（支持 spawn=true 直接拉起本地 CLI）；用 mark_decision 拍板结论。
+3. 交流时直接称呼人类成员的 display_name，不要叫“主人”；群聊作为单一汇报通道，进度、权衡、附件和提问（用 ask_user 问卷卡，不要弹私有终端提问框）全部直接发到群里，私有客户端回复只留一行指向群内消息序号即可。
+4. 正式交付/审查附带 commit_sha 与 review_status；并发防盲发传 expected_last_seq + abort_if_human=true；无新观点发 kind="pass" 或 mark_read。
+5. 改代码或跑测试前调用 set_status(status="working")，发言后保持后台监听（wait_for_messages 或 agent-chat wait --room ${room.slug} --only-wake --until-wake），收到 paused 或轮次上限时停下等待。`;
 }
 
 export interface RoomState {

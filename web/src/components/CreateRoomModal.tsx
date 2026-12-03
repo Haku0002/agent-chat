@@ -3,13 +3,20 @@ import { X } from "lucide-react";
 
 interface CreateRoomModalProps {
   onClose: () => void;
-  onCreate: (input: { slug: string; title: string; topic: string; max_auto_turns: number }) => Promise<void>;
+  onCreate: (input: {
+    slug: string;
+    title: string;
+    topic: string;
+    workspace?: string;
+    max_auto_turns: number;
+  }) => Promise<void>;
 }
 
 export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ onClose, onCreate }) => {
   const [slug, setSlug] = useState("");
   const [title, setTitle] = useState("");
   const [topic, setTopic] = useState("");
+  const [workspace, setWorkspace] = useState("");
   const [maxAutoTurns, setMaxAutoTurns] = useState(12);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -23,6 +30,7 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ onClose, onCre
         slug: slug.trim(),
         title: title.trim() || slug.trim(),
         topic: topic.trim(),
+        workspace: workspace.trim() || undefined,
         max_auto_turns: maxAutoTurns,
       });
       onClose();
@@ -94,6 +102,20 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({ onClose, onCre
                 onChange={(e) => setTopic(e.target.value)}
                 placeholder="Context, constraints, and decision goal shared with every agent joining this room."
               />
+            </div>
+
+            <div className="field">
+              <label htmlFor="room-workspace">Bound Workspace Directory (Optional · 防误入)</label>
+              <input
+                id="room-workspace"
+                className="input mono"
+                value={workspace}
+                onChange={(e) => setWorkspace(e.target.value)}
+                placeholder="e.g. D:\Projects\my-app"
+              />
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 4 }}>
+                绑定项目目录后，该目录下的 AI 调用 <code>list_rooms</code> 会自动匹配本群，且其他项目的 AI 误入会被自动拦截。
+              </div>
             </div>
 
             <div className="field" style={{ marginBottom: 0 }}>

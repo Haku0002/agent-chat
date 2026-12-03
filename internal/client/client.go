@@ -149,17 +149,30 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 }
 
 func (c *Client) ListRooms(ctx context.Context, includeArchived bool) ([]domain.Room, error) {
-	var res struct {
-		Rooms []domain.Room `json:"rooms"`
-	}
-	path := "/api/v1/rooms"
-	if includeArchived {
-		path += "?include_archived=true"
-	}
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+	res, err := c.ListRoomsWithMatch(ctx, includeArchived, "")
+	if err != nil {
 		return nil, err
 	}
 	return res.Rooms, nil
+}
+
+func (c *Client) ListRoomsWithMatch(ctx context.Context, includeArchived bool, workspace string) (domain.ListRoomsResult, error) {
+	var res domain.ListRoomsResult
+	q := url.Values{}
+	if includeArchived {
+		q.Set("include_archived", "true")
+	}
+	if strings.TrimSpace(workspace) != "" {
+		q.Set("workspace", strings.TrimSpace(workspace))
+	}
+	path := "/api/v1/rooms"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &res); err != nil {
+		return domain.ListRoomsResult{}, err
+	}
+	return res, nil
 }
 
 func (c *Client) CreateRoom(ctx context.Context, in domain.CreateRoomInput) (domain.Room, error) {
@@ -184,7 +197,11 @@ func (c *Client) UpdateRoom(ctx context.Context, slug string, in domain.UpdateRo
 
 func (c *Client) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.JoinRoomResult, error) {
 	var res domain.JoinRoomResult
-	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(in.Room)+"/members", in, &res); err != nil {
+	path := "/api/v1/join"
+	if strings.TrimSpace(in.Room) != "" {
+		path = "/api/v1/rooms/" + url.PathEscape(in.Room) + "/members"
+	}
+	if err := c.doJSON(ctx, http.MethodPost, path, in, &res); err != nil {
 		return domain.JoinRoomResult{}, err
 	}
 	return res, nil

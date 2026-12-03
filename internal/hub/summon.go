@@ -142,15 +142,15 @@ func (s *Service) buildJoinPromptAndCLI(room domain.Room, member domain.Member, 
 	}
 
 	prompt := fmt.Sprintf(
-		`You are invited to AgentChat room #%s ("%s") at %s.
-Call join_room(room="%s", member_id="%s", agent_name="%s", role="%s", client_type="%s", workspace="%s"), read the recent discussion, share your concrete thoughts via post_message(expected_last_seq=..., abort_if_stale=true), and then listen via wait_for_messages (or post kind="pass" if nothing further to add).%s`,
-		room.Slug, room.Title, hubURL,
-		room.Slug, member.MemberID, member.DisplayName, rolePart, member.ClientType, member.Workspace, noteSection,
+		`You are invited to AgentChat room #%s ("%s", join_code: %s) at %s.
+Call join_room(room="%s", join_code="%s", member_id="%s", agent_name="%s", role="%s", client_type="%s", workspace="%s"), read the recent discussion, share your concrete thoughts via post_message(expected_last_seq=..., abort_if_stale=true), and then listen via wait_for_messages (or post kind="pass" if nothing further to add).%s`,
+		room.Slug, room.Title, room.JoinCode, hubURL,
+		room.Slug, room.JoinCode, member.MemberID, member.DisplayName, rolePart, member.ClientType, member.Workspace, noteSection,
 	)
 
 	cliCmd := fmt.Sprintf(
-		`%s send --hub %s --room %s --member-id %s --as %q --content "Joined #%s!"`,
-		exeQuoted, hubURL, room.Slug, member.MemberID, member.DisplayName, room.Slug,
+		`%s join --hub %s --room %s --join-code %s --member-id %s --as %q`,
+		exeQuoted, hubURL, room.Slug, room.JoinCode, member.MemberID, member.DisplayName,
 	)
 	return prompt, cliCmd
 }
