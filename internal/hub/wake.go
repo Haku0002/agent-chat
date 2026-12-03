@@ -245,7 +245,7 @@ func (s *Service) isSessionActiveAcrossRooms(ctx context.Context, member domain.
 	if s.isWaiting(member.MemberID) {
 		return true, fmt.Sprintf("member %s has an active wait_for_messages call", member.MemberID)
 	}
-	if member.Status.IsActive() {
+	if !member.Removed && member.Status.IsActive() {
 		return true, fmt.Sprintf("member is currently %s", member.Status)
 	}
 	siblings, err := s.store.ListMembersByConversationRef(ctx, member.ConversationRef)
@@ -521,6 +521,20 @@ func (s *Service) scheduleAutoWakeForMember(room domain.Room, member domain.Memb
 		delay = 4 * time.Second
 	}
 	s.scheduleSessionDrainTimer(lockKey, member.ConversationRef, delay)
+}
+
+func (s *Service) onMemberBecameIdle(ctx context.Context, m domain.Member) {
+	if m.IsHuman || strings.TrimSpace(m.ConversationRef) == "" {
+		return
+	}
+	normHarness, _, ok := SupportsAutoResume(m.ClientType)
+	if !ok {
+		return
+	}
+	if active, _ := s.isSessionActiveAcrossRooms(ctx, m); active {
+		return
+	}
+	s.scheduleNextPendingRoomWake(ctx, sessionWakeKey(normHarness, m.ConversationRef), m.ConversationRef)
 }
 
 func (s *Service) scheduleNextPendingRoomWake(ctx context.Context, lockKey, convRef string) {

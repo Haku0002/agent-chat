@@ -136,6 +136,9 @@ func (s *Service) reapOnce(ctx context.Context) {
 	for _, m := range changed {
 		s.emit("member.updated", m.RoomSlug, m)
 		roomsTouched[m.RoomSlug] = struct{}{}
+		if !m.Status.IsActive() {
+			s.onMemberBecameIdle(ctx, m)
+		}
 	}
 	for slug := range roomsTouched {
 		if r, err := s.store.GetRoom(ctx, slug); err == nil {
@@ -456,6 +459,7 @@ func (s *Service) LeaveRoom(ctx context.Context, slug, memberID string) (domain.
 	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
 		s.emit("room.updated", r.Slug, r)
 	}
+	s.onMemberBecameIdle(ctx, m)
 	return m, nil
 }
 
@@ -530,6 +534,7 @@ func (s *Service) RemoveMember(ctx context.Context, slug, memberID string) (doma
 		Event:          domain.RoomEventKicked,
 		TargetMemberID: m.MemberID,
 	})
+	s.onMemberBecameIdle(ctx, m)
 	return m, nil
 }
 
@@ -628,6 +633,9 @@ func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status d
 			s.emit("room.updated", r.Slug, r)
 		}
 	}
+	if status == domain.StatusIdle {
+		s.onMemberBecameIdle(ctx, m)
+	}
 	return m, nil
 }
 
@@ -667,6 +675,15 @@ func (s *Service) DisconnectMCPSession(ctx context.Context, sessionID string) {
 		if r, err := s.store.GetRoom(ctx, slug); err == nil {
 			s.emit("room.updated", r.Slug, r)
 		}
+	}
+	seenSessions := make(map[string]bool)
+	for _, m := range affected {
+		key := strings.ToLower(m.ClientType + ":" + m.ConversationRef)
+		if seenSessions[key] {
+			continue
+		}
+		seenSessions[key] = true
+		s.onMemberBecameIdle(ctx, m)
 	}
 }
 
@@ -986,6 +1003,9 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 					s.emit("member.updated", slug, updated)
 					if r, err := s.store.GetRoom(cleanCtx, slug); err == nil {
 						s.emit("room.updated", slug, r)
+					}
+					if !nextStatus.IsActive() {
+						s.onMemberBecameIdle(cleanCtx, updated)
 					}
 				}
 			}

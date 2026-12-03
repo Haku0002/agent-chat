@@ -788,40 +788,33 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 	case <-time.After(120 * time.Millisecond):
 	}
 
-	// Mark member idle (turn finished cleanly).
-	if _, err := svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle); err != nil {
-		t.Fatalf("set idle: %v", err)
-	}
-
-	// 1b. Peer chat WITHOUT mentioning Codex-Reviewer must NOT trigger auto-wake even when idle.
+	// Mark read for seq 1, then post a SECOND unread mention while still online ->
+	// deferred during online, and MUST auto-wake as soon as set_status(idle) is called (no extra message needed!).
+	_, _ = svc.MarkRead(ctx, "general", codexJoin.Member.MemberID, 1)
 	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
 		Room:     "general",
 		MemberID: peer.Member.MemberID,
-		Content:  "Just a note to myself",
+		Content:  "@Codex-Reviewer unread mention queued while online",
 	}); err != nil {
-		t.Fatalf("post peer unmentioned: %v", err)
+		t.Fatalf("post queued mention while online: %v", err)
 	}
 	select {
 	case c := <-calls:
-		t.Fatalf("unexpected auto-wake on unmentioned peer message: %+v", c)
+		t.Fatalf("unexpected premature wake while still online: %+v", c)
 	case <-time.After(120 * time.Millisecond):
 	}
 
-	// 2. Peer @mentions Codex-Reviewer while idle -> triggers auto-wake after debounce.
-	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
-		Room:     "general",
-		MemberID: peer.Member.MemberID,
-		Content:  "@Codex-Reviewer please check commit abc1234",
-	}); err != nil {
-		t.Fatalf("post peer mention: %v", err)
+	// Switching to idle immediately drains the unread queued mention!
+	if _, err := svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle); err != nil {
+		t.Fatalf("set idle: %v", err)
 	}
 	select {
 	case c := <-calls:
-		if c.harness != "codex" || c.convRef != "01999999-1111-7222-8333-444444444444" {
-			t.Fatalf("unexpected wake call: %+v", c)
+		if c.room != "general" || c.harness != "codex" || c.convRef != "01999999-1111-7222-8333-444444444444" {
+			t.Fatalf("unexpected idle-handover wake call: %+v", c)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected auto-wake to fire on @mention while idle")
+		t.Fatalf("expected queued unread mention to auto-wake immediately after set_status(idle)")
 	}
 	<-firstBlocked
 
@@ -886,7 +879,8 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 		t.Fatalf("expected room2 AND room3 both woken, got %+v", drained)
 	}
 
-	// 4. Cross-room active suppression: if #room2 sibling is online, #general (even though idle) must NOT auto-wake.
+	// 4. Cross-room handover: if #room2 sibling is online, #general (even though idle) must NOT auto-wake
+	//    until #room2 ALSO transitions to idle—at which point #general's queued unread message drains automatically!
 	time.Sleep(80 * time.Millisecond)
 	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
 	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusOnline)
@@ -898,7 +892,58 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 		t.Fatalf("expected cross-room active session in #room2 to suppress #general auto-wake, got %+v", c)
 	case <-time.After(150 * time.Millisecond):
 	}
+	// Now last active room (#room2) transitions to idle -> queued #general message wakes automatically!
 	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusIdle)
+	select {
+	case c := <-calls:
+		if c.room != "general" {
+			t.Fatalf("expected #general queued message to wake after #room2 exited, got %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected queued #general message to wake after last active room #room2 transitioned to idle")
+	}
+	time.Sleep(80 * time.Millisecond)
+	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
+
+	// 4b. WaitForMessages cancellation handover: if #room2 is actively waiting in WaitForMessages,
+	//     and #general receives an unread human message, canceling WaitForMessages transitions #room2
+	//     to idle and drains #general's queued trigger automatically without a second message.
+	_, _ = svc.MarkRead(ctx, "general", codexJoin.Member.MemberID, 999)
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_, _ = svc.WaitForMessages(waitCtx, domain.WaitForMessagesInput{
+			Room:       "room2",
+			MemberID:   codexRoom2.Member.MemberID,
+			AfterSeq:   999,
+			TimeoutSec: 5,
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && svc.Broker().ActiveWaiterCount() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Ping #general while #room2 is in WaitForMessages", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human in general during wait: %v", err)
+	}
+	select {
+	case c := <-calls:
+		t.Fatalf("expected active WaitForMessages in #room2 to suppress #general auto-wake, got %+v", c)
+	case <-time.After(120 * time.Millisecond):
+	}
+	cancelWait()
+	<-waitDone
+	select {
+	case c := <-calls:
+		if c.room != "general" {
+			t.Fatalf("expected #general queued message to drain after WaitForMessages canceled to idle, got %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected queued #general wake after WaitForMessages canceled to idle")
+	}
+	time.Sleep(80 * time.Millisecond)
+	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
 
 	// 5. Explicit manual WakeMember triggers resume cleanly when all room memberships are idle.
 	wakeRes, err := svc.WakeMember(ctx, domain.WakeMemberInput{
