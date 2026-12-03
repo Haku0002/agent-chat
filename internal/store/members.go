@@ -105,6 +105,33 @@ func (s *Store) GetMember(ctx context.Context, slug, memberID string) (domain.Me
 	return m, nil
 }
 
+// ListMembersByConversationRef returns all non-removed AI members across all rooms bound to conversationRef.
+func (s *Store) ListMembersByConversationRef(ctx context.Context, conversationRef string) ([]domain.Member, error) {
+	ref := strings.TrimSpace(conversationRef)
+	if ref == "" {
+		return nil, nil
+	}
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT `+memberSelectCols+`
+		FROM members
+		WHERE removed = 0 AND is_human = 0 AND LOWER(conversation_ref) = LOWER(?)
+	`, ref)
+	if err != nil {
+		return nil, fmt.Errorf("list members by conversation_ref: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.Member, 0)
+	for rows.Next() {
+		m, err := scanMember(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan sibling member: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // HasRebindableMember reports whether JoinRoom for this input would rebind an existing
 // non-removed member or pre-invited seat in the target room rather than creating a brand-new member.
 func (s *Store) HasRebindableMember(ctx context.Context, slug string, in domain.JoinRoomInput) (bool, error) {

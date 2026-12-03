@@ -773,7 +773,26 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 		t.Fatalf("join peer: %v", err)
 	}
 
-	// 1. Peer chat WITHOUT mentioning Codex-Reviewer must NOT trigger auto-wake.
+	// 1. While Codex-Reviewer is StatusOnline (e.g. inspecting code mid-turn), even @mention MUST NOT auto-wake.
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: peer.Member.MemberID,
+		Content:  "@Codex-Reviewer ping while online inspecting code",
+	}); err != nil {
+		t.Fatalf("post mention while online: %v", err)
+	}
+	select {
+	case c := <-calls:
+		t.Fatalf("unexpected auto-wake while member is StatusOnline: %+v", c)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Mark member idle (turn finished cleanly).
+	if _, err := svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle); err != nil {
+		t.Fatalf("set idle: %v", err)
+	}
+
+	// 1b. Peer chat WITHOUT mentioning Codex-Reviewer must NOT trigger auto-wake even when idle.
 	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
 		Room:     "general",
 		MemberID: peer.Member.MemberID,
@@ -801,69 +820,69 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 			t.Fatalf("unexpected wake call: %+v", c)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected auto-wake to fire on @mention")
+		t.Fatalf("expected auto-wake to fire on @mention while idle")
 	}
 	<-firstBlocked
 
-	// 3. Single-flight: human message while wake #1 is in flight does NOT spawn overlap,
-	//    but queues a follow-up wake once wake #1 finishes with unread messages remaining.
-	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Also check edge case #2", domain.KindChat, nil, nil, "", "", nil); err != nil {
-		t.Fatalf("post human while in flight: %v", err)
+	// 3. Cross-room session single-flight: join the SAME conversation_ref in #room2,
+	//    mark #room2 member idle, and post human message in #room2 while wake #1 is running in #general.
+	//    Must NOT overlap because lock is scoped by conversation_ref!
+	if _, err := svc.CreateRoom(ctx, domain.CreateRoomInput{Slug: "room2", Title: "Room 2", Topic: "Second room"}); err != nil {
+		t.Fatalf("create room2: %v", err)
+	}
+	codexRoom2, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "room2",
+		AgentName:       "Codex-Reviewer",
+		ClientType:      "codex",
+		ConversationRef: "01999999-1111-7222-8333-444444444444",
+		Workspace:       `D:\work\demo`,
+		AutoWake:        true,
+	})
+	if err != nil {
+		t.Fatalf("join room2: %v", err)
+	}
+	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusIdle)
+
+	if _, err := svc.PostHumanMessage(ctx, "room2", "Owner", "Cross-room message while wake #1 in flight", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human in room2 while in flight: %v", err)
 	}
 	select {
 	case c := <-calls:
-		t.Fatalf("single-flight violated; overlapping wake fired: %+v", c)
+		t.Fatalf("session-level single-flight violated across rooms; overlapping wake fired: %+v", c)
 	case <-time.After(120 * time.Millisecond):
 	}
 
+	// Release wake #1 -> queued follow-up wake for #room2 fires cleanly once wake #1 exits.
 	close(releaseFirst)
 	select {
 	case c := <-calls:
 		if c.harness != "codex" {
-			t.Fatalf("expected queued follow-up wake for codex, got %+v", c)
+			t.Fatalf("expected queued cross-room follow-up wake for codex, got %+v", c)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected queued follow-up wake after first resume exited with unread human message")
+		t.Fatalf("expected queued cross-room follow-up wake after wake #1 exited")
 	}
 
-	// 4. Wait for follow-up to complete and mark read; active wait_for_messages must suppress auto-wake.
+	// 4. Cross-room active suppression: if #room2 sibling is online, #general (even though idle) must NOT auto-wake.
 	time.Sleep(80 * time.Millisecond)
-	waitCtx, cancelWait := context.WithCancel(ctx)
-	defer cancelWait()
-	waitStarted := make(chan struct{})
-	go func() {
-		close(waitStarted)
-		_, _ = svc.WaitForMessages(waitCtx, domain.WaitForMessagesInput{
-			Room:       "general",
-			MemberID:   codexJoin.Member.MemberID,
-			AfterSeq:   3,
-			TimeoutSec: 5,
-		})
-	}()
-	<-waitStarted
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && svc.Broker().ActiveWaiterCount() == 0 {
-		time.Sleep(5 * time.Millisecond)
+	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
+	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusOnline)
+	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Ping #general while same session active in #room2", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human in general: %v", err)
 	}
-	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Live ping while waiting", domain.KindChat, nil, nil, "", "", nil); err != nil {
-		t.Fatalf("post human while waiting: %v", err)
-	}
-	// Mark read immediately as the live turn would, then verify no duplicate auto-wake fires.
-	_, _ = svc.MarkRead(ctx, "general", codexJoin.Member.MemberID, 4)
-	cancelWait()
 	select {
 	case c := <-calls:
-		t.Fatalf("auto-wake should not fire after live waiter/read handled message: %+v", c)
+		t.Fatalf("expected cross-room active session in #room2 to suppress #general auto-wake, got %+v", c)
 	case <-time.After(150 * time.Millisecond):
 	}
+	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusIdle)
 
-	// 5. Explicit manual WakeMember triggers resume cleanly when idle.
-	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
+	// 5. Explicit manual WakeMember triggers resume cleanly when all room memberships are idle.
 	wakeRes, err := svc.WakeMember(ctx, domain.WakeMemberInput{
 		Room:     "general",
 		MemberID: codexJoin.Member.MemberID,
 		Reason:   "Manual nudge",
-		Force:    true,
+		Force:    false,
 	})
 	if err != nil || !wakeRes.Woken || wakeRes.Harness != "codex" {
 		t.Fatalf("manual WakeMember failed: res=%+v err=%v", wakeRes, err)
