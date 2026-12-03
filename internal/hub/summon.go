@@ -1,11 +1,10 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -44,7 +43,7 @@ func (s *Service) spawnHarnessAgent(
 		return 0, "", err
 	}
 
-	binPath, err := exec.LookPath(binName)
+	binPath, err := resolveHarnessExecutable(binName)
 	if err != nil {
 		return 0, "", domain.NewError(
 			domain.ErrInvalidArgument,
@@ -62,24 +61,36 @@ func (s *Service) spawnHarnessAgent(
 		return 0, "", domain.NewError(domain.ErrInvalidArgument, "workspace directory does not exist: "+workDir, "")
 	}
 
-	var args []string
+	var (
+		args      []string
+		passStdin bool
+	)
 	switch normHarness {
 	case "claude-code":
-		args = []string{"-p", "--permission-mode", "bypassPermissions", invitePrompt}
+		args = []string{"-p", "--permission-mode", "bypassPermissions"}
+		passStdin = true
 	case "codex":
-		args = []string{"exec", "--skip-git-repo-check", "-s", "danger-full-access", "-C", workDir, invitePrompt}
+		args = []string{"exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-C", workDir, "-"}
+		passStdin = true
 	case "omp":
 		args = []string{"-p", "--auto-approve", "--cwd", workDir, invitePrompt}
 	case "antigravity":
 		args = []string{"-p", "--dangerously-skip-permissions", invitePrompt}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-	cmd := exec.CommandContext(ctx, binPath, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	cmd := wrapBatchCommandIfNeeded(ctx, binPath, args)
 	cmd.Dir = workDir
 	hideWindowAttr(cmd)
+	if passStdin {
+		cmd.Stdin = strings.NewReader(invitePrompt)
+	} else {
+		cmd.Stdin = strings.NewReader("")
+	}
+	cmd.Stdout = io.Discard
 
-	var stderrBuf bytes.Buffer
+	var stderrBuf limitedBuffer
+	stderrBuf.max = 2048
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {

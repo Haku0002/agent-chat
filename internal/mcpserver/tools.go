@@ -89,6 +89,7 @@ func AllTools() []ToolDefinition {
 					"conversation_ref": map[string]any{"type": "string", "description": "Conversation ID or session tag used to identify and rebind this conversation."},
 					"workspace":        map[string]any{"type": "string", "description": "Current repository or worktree path (strongly recommended so the Hub prevents wrong-room joins)."},
 					"member_id":        map[string]any{"type": "string", "description": "Optional existing or pre-invited member_id to explicitly bind."},
+					"auto_wake":        map[string]any{"type": "boolean", "description": "Optional: enable Hub post-turn session auto-resume (codex/claude-code/antigravity with real conversation_ref UUID) when @mentioned or a human posts while idle."},
 					"context_limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "Number of recent messages to return (default 20)."},
 				},
 				"required":             []string{"agent_name"},
@@ -135,6 +136,7 @@ func AllTools() []ToolDefinition {
 					"conversation_ref": map[string]any{"type": "string"},
 					"workspace":        map[string]any{"type": "string"},
 					"muted":            map[string]any{"type": "boolean", "description": "Mute or unmute an AI member."},
+					"auto_wake":        map[string]any{"type": "boolean", "description": "Enable or disable Hub post-turn session auto-resume (requires codex/claude-code/antigravity + conversation_ref UUID)."},
 				},
 				"required":             []string{"room", "member_id"},
 				"additionalProperties": false,
@@ -474,6 +476,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			ConversationRef string `json:"conversation_ref"`
 			Workspace       string `json:"workspace"`
 			MemberID        string `json:"member_id"`
+			AutoWake        bool   `json:"auto_wake"`
 			ContextLimit    int    `json:"context_limit"`
 		}
 		if err := decodeStrict(args, &p); err != nil {
@@ -489,6 +492,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			ConversationRef: p.ConversationRef,
 			Workspace:       p.Workspace,
 			MemberID:        p.MemberID,
+			AutoWake:        p.AutoWake,
 			MCPSessionID:    sessionID,
 			ContextLimit:    p.ContextLimit,
 		})
@@ -535,6 +539,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			ConversationRef *string `json:"conversation_ref"`
 			Workspace       *string `json:"workspace"`
 			Muted           *bool   `json:"muted"`
+			AutoWake        *bool   `json:"auto_wake"`
 		}
 		if err := decodeStrict(args, &p); err != nil {
 			return wrapDomainErr(err), nil
@@ -550,6 +555,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			ConversationRef: p.ConversationRef,
 			Workspace:       p.Workspace,
 			Muted:           p.Muted,
+			AutoWake:        p.AutoWake,
 		})
 		if err != nil {
 			return wrapDomainErr(err), nil

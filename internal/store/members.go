@@ -13,7 +13,7 @@ import (
 
 const memberSelectCols = `
 	member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-	conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+	conversation_ref, workspace, status, muted, auto_wake, removed, last_read_seq, last_delivered_seq,
 	mcp_session_id, joined_at, last_seen_at
 `
 
@@ -23,6 +23,7 @@ func scanMember(sc scanner) (domain.Member, error) {
 		isHuman    int
 		status     string
 		muted      int
+		autoWake   int
 		removed    int
 		joinedAt   string
 		lastSeenAt string
@@ -39,6 +40,7 @@ func scanMember(sc scanner) (domain.Member, error) {
 		&m.Workspace,
 		&status,
 		&muted,
+		&autoWake,
 		&removed,
 		&m.LastReadSeq,
 		&m.LastDeliveredSeq,
@@ -52,6 +54,7 @@ func scanMember(sc scanner) (domain.Member, error) {
 	m.IsHuman = isHuman == 1
 	m.Status = domain.MemberStatus(status)
 	m.Muted = muted == 1
+	m.AutoWake = autoWake == 1
 	m.Removed = removed == 1
 	m.JoinedAt = parseTime(joinedAt)
 	m.LastSeenAt = parseTime(lastSeenAt)
@@ -245,11 +248,12 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 				    client_type = CASE WHEN ? != 'unknown' THEN ? ELSE client_type END,
 				    conversation_ref = CASE WHEN ? != '' THEN ? ELSE conversation_ref END,
 				    workspace = CASE WHEN ? != '' THEN ? ELSE workspace END,
+				    auto_wake = CASE WHEN ? = 1 THEN 1 ELSE auto_wake END,
 				    status = 'online',
 				    mcp_session_id = CASE WHEN ? != '' THEN ? ELSE mcp_session_id END,
 				    last_seen_at = ?
 				WHERE member_id = ?
-			`, keepName, agentID, keepName, displayName, displayName, role, role, clientType, clientType, convRef, convRef, workspace, workspace, in.MCPSessionID, in.MCPSessionID, now, memberID); err != nil {
+			`, keepName, agentID, keepName, displayName, displayName, role, role, clientType, clientType, convRef, convRef, workspace, workspace, boolToInt(in.AutoWake && !in.IsHuman), in.MCPSessionID, in.MCPSessionID, now, memberID); err != nil {
 				return fmt.Errorf("rebind member: %w", err)
 			}
 		} else {
@@ -262,11 +266,11 @@ func (s *Store) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain.J
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO members (
 					member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-					conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+					conversation_ref, workspace, status, muted, auto_wake, removed, last_read_seq, last_delivered_seq,
 					mcp_session_id, joined_at, last_seen_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 0, 0, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 0, ?, 0, ?, ?, ?, ?, ?)
 			`, memberID, slug, agentID, displayName, boolToInt(in.IsHuman), role, clientType,
-				convRef, workspace, latestSeq, latestSeq, in.MCPSessionID, now, now); err != nil {
+				convRef, workspace, boolToInt(in.AutoWake && !in.IsHuman), latestSeq, latestSeq, in.MCPSessionID, now, now); err != nil {
 				return fmt.Errorf("insert member: %w", err)
 			}
 		}
@@ -393,12 +397,13 @@ func (s *Store) UpdateMember(ctx context.Context, slug, memberID string, in doma
 			conversationRef string
 			workspace       string
 			mutedInt        int
+			autoWakeInt     int
 			removedInt      int
 		)
 		err = tx.QueryRowContext(ctx, `
-			SELECT agent_id, display_name, is_human, role, client_type, conversation_ref, workspace, muted, removed
+			SELECT agent_id, display_name, is_human, role, client_type, conversation_ref, workspace, muted, auto_wake, removed
 			FROM members WHERE room_slug = ? AND member_id = ?
-		`, norm, memberID).Scan(&agentID, &displayName, &isHumanInt, &role, &clientType, &conversationRef, &workspace, &mutedInt, &removedInt)
+		`, norm, memberID).Scan(&agentID, &displayName, &isHumanInt, &role, &clientType, &conversationRef, &workspace, &mutedInt, &autoWakeInt, &removedInt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NewError(domain.ErrMemberNotFound, "member not found in room", "")
 		}
@@ -411,6 +416,7 @@ func (s *Store) UpdateMember(ctx context.Context, slug, memberID string, in doma
 
 		wasMuted := mutedInt == 1
 		newMuted := wasMuted
+		newAutoWake := autoWakeInt == 1
 
 		if in.DisplayName != nil {
 			v, err := domain.ValidateDisplayName(*in.DisplayName)
@@ -457,12 +463,18 @@ func (s *Store) UpdateMember(ctx context.Context, slug, memberID string, in doma
 				event = domain.RoomEventUnmuted
 			}
 		}
+		if in.AutoWake != nil {
+			if isHumanInt == 1 && *in.AutoWake {
+				return domain.NewError(domain.ErrInvalidArgument, "auto_wake only applies to AI members", "")
+			}
+			newAutoWake = *in.AutoWake
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
-			SET agent_id = ?, display_name = ?, role = ?, client_type = ?, conversation_ref = ?, workspace = ?, muted = ?
+			SET agent_id = ?, display_name = ?, role = ?, client_type = ?, conversation_ref = ?, workspace = ?, muted = ?, auto_wake = ?
 			WHERE room_slug = ? AND member_id = ?
-		`, agentID, displayName, role, clientType, conversationRef, workspace, boolToInt(newMuted), norm, memberID); err != nil {
+		`, agentID, displayName, role, clientType, conversationRef, workspace, boolToInt(newMuted), boolToInt(newAutoWake), norm, memberID); err != nil {
 			return fmt.Errorf("update member: %w", err)
 		}
 		return tx.Commit()

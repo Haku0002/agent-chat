@@ -243,6 +243,32 @@ func (h *Handlers) InviteAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (h *Handlers) WakeMember(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	memberID := r.PathValue("member_id")
+	var in struct {
+		Reason string `json:"reason"`
+		Force  bool   `json:"force"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &in); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	res, err := h.svc.WakeMember(r.Context(), domain.WakeMemberInput{
+		Room:     slug,
+		MemberID: memberID,
+		Reason:   in.Reason,
+		Force:    in.Force,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (h *Handlers) SetMemberStatus(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	memberID := r.PathValue("member_id")

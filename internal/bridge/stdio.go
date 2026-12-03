@@ -146,6 +146,8 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 		return nil
 	}
 
+	var reinitializeSession func(reqCtx context.Context, staleSID string)
+
 	startSSE := func(sid string) {
 		sessMu.Lock()
 		if sseCancel != nil {
@@ -168,26 +170,65 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 				req.Header.Set("Authorization", "Bearer "+cfg.Token)
 			}
 			resp, err := httpClient.Do(req)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return
+			if err == nil {
+				if resp.StatusCode == http.StatusOK {
+					reader := bufio.NewReader(resp.Body)
+					for {
+						line, rErr := reader.ReadString('\n')
+						if rErr != nil {
+							break
+						}
+						line = strings.TrimRight(line, "\r\n")
+						if strings.HasPrefix(line, "data:") {
+							data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+							if data != "" {
+								_ = writeLine([]byte(data))
+							}
+						}
+					}
+				}
+				_ = resp.Body.Close()
 			}
 
-			reader := bufio.NewReader(resp.Body)
-			for {
-				line, err := reader.ReadString('\n')
-				if err != nil {
+			// If the Hub restarted and dropped our SSE stream unexpectedly while this bridge is
+			// still alive and bound to sid, reconnect promptly so clients receive
+			// notifications/tools/list_changed and member heartbeats rebind within ~1s.
+			if sseCtx.Err() != nil || bridgeCtx.Err() != nil || getSessionID() != sid {
+				return
+			}
+			backoff := 400 * time.Millisecond
+			for attempt := 0; attempt < 6; attempt++ {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-sseCtx.Done():
+					timer.Stop()
+					return
+				case <-bridgeCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if getSessionID() != sid {
 					return
 				}
-				line = strings.TrimRight(line, "\r\n")
-				if strings.HasPrefix(line, "data:") {
-					data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-					if data != "" {
-						_ = writeLine([]byte(data))
-					}
+				rCtx, rCancel := context.WithTimeout(bridgeCtx, 4*time.Second)
+				if cfg.AutoStart {
+					_ = EnsureHubRunning(rCtx, AutoStartConfig{
+						HubURL: hubURL,
+						Token:  cfg.Token,
+						DBPath: cfg.DBPath,
+					})
+				}
+				if reinitializeSession != nil {
+					reinitializeSession(rCtx, sid)
+				}
+				rCancel()
+				if getSessionID() != sid {
+					return
+				}
+				backoff *= 2
+				if backoff > 3*time.Second {
+					backoff = 3 * time.Second
 				}
 			}
 		}()
@@ -298,7 +339,7 @@ func RunStdioBridge(ctx context.Context, cfg StdioConfig) error {
 		}
 	}
 
-	reinitializeSession := func(reqCtx context.Context, staleSID string) {
+	reinitializeSession = func(reqCtx context.Context, staleSID string) {
 		reinitMu.Lock()
 		defer reinitMu.Unlock()
 

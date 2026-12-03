@@ -10,6 +10,7 @@ import {
   type Room,
   type ServerMeta,
   type WSEvent,
+  type WakeMemberResult,
   isRecord,
   parseWSEvent,
 } from "../types/domain";
@@ -212,7 +213,7 @@ export const api = {
   async updateMember(
     slug: string,
     memberId: string,
-    patch: { display_name?: string; role?: string; muted?: boolean },
+    patch: { display_name?: string; role?: string; muted?: boolean; auto_wake?: boolean },
   ): Promise<Member> {
     const res = await request<{ member: Member }>(
       `/api/v1/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}`,
@@ -222,6 +223,20 @@ export const api = {
       },
     );
     return res.member;
+  },
+
+  async wakeMember(
+    slug: string,
+    memberId: string,
+    opts?: { reason?: string; force?: boolean },
+  ): Promise<WakeMemberResult> {
+    return request<WakeMemberResult>(
+      `/api/v1/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}/wake`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts ?? {}),
+      },
+    );
   },
 
   async removeMember(slug: string, memberId: string): Promise<void> {

@@ -226,6 +226,7 @@ type Member struct {
 	Workspace        string       `json:"workspace"`
 	Status           MemberStatus `json:"status"`
 	Muted            bool         `json:"muted"`
+	AutoWake         bool         `json:"auto_wake"`
 	Removed          bool         `json:"removed"`
 	LastReadSeq      int64        `json:"last_read_seq"`
 	LastDeliveredSeq int64        `json:"last_delivered_seq"`
@@ -371,6 +372,7 @@ type JoinRoomInput struct {
 	ConversationRef string `json:"conversation_ref,omitempty"`
 	Workspace       string `json:"workspace,omitempty"`
 	MemberID        string `json:"member_id,omitempty"`
+	AutoWake        bool   `json:"auto_wake,omitempty"`
 	IsHuman         bool   `json:"is_human,omitempty"`
 	MCPSessionID    string `json:"-"`
 	ContextLimit    int    `json:"context_limit,omitempty"`
@@ -397,6 +399,25 @@ type UpdateMemberInput struct {
 	ConversationRef *string `json:"conversation_ref,omitempty"`
 	Workspace       *string `json:"workspace,omitempty"`
 	Muted           *bool   `json:"muted,omitempty"`
+	AutoWake        *bool   `json:"auto_wake,omitempty"`
+}
+
+type WakeMemberInput struct {
+	Room     string `json:"room"`
+	MemberID string `json:"member_id"`
+	Reason   string `json:"reason,omitempty"`
+	Force    bool   `json:"force,omitempty"`
+}
+
+type WakeMemberResult struct {
+	Woken           bool   `json:"woken"`
+	MemberID        string `json:"member_id"`
+	DisplayName     string `json:"display_name"`
+	Harness         string `json:"harness,omitempty"`
+	ConversationRef string `json:"conversation_ref,omitempty"`
+	PID             int    `json:"pid,omitempty"`
+	Status          string `json:"status"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 type InviteAgentInput struct {

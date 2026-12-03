@@ -218,6 +218,19 @@ func (c *Client) WhoIsOnline(ctx context.Context, slug string) (domain.Room, []d
 	return res.Room, res.Members, nil
 }
 
+func (c *Client) WakeMember(ctx context.Context, in domain.WakeMemberInput) (domain.WakeMemberResult, error) {
+	var res domain.WakeMemberResult
+	path := fmt.Sprintf("/api/v1/rooms/%s/members/%s/wake", url.PathEscape(in.Room), url.PathEscape(in.MemberID))
+	body := map[string]any{
+		"reason": in.Reason,
+		"force":  in.Force,
+	}
+	if err := c.doJSON(ctx, http.MethodPost, path, body, &res); err != nil {
+		return domain.WakeMemberResult{}, err
+	}
+	return res, nil
+}
+
 type ReadRequest struct {
 	MemberID      string
 	AfterSeq      *int64

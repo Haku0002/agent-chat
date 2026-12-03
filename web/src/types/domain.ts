@@ -29,6 +29,22 @@ export interface Room {
   updated_at: string;
 }
 
+export interface WakeMemberResult {
+  woken: boolean;
+  member_id: string;
+  display_name: string;
+  harness?: string;
+  conversation_ref?: string;
+  pid?: number;
+  status: string;
+  reason?: string;
+}
+
+export function supportsAutoResume(clientType: string): boolean {
+  const norm = clientType.trim().toLowerCase();
+  return norm === "codex" || norm === "claude-code" || norm === "antigravity";
+}
+
 export interface InviteAgentResult {
   member: Member;
   room: Room;
@@ -88,6 +104,7 @@ export interface Member {
   workspace: string;
   status: MemberStatus;
   muted: boolean;
+  auto_wake?: boolean;
   removed: boolean;
   last_read_seq: number;
   last_delivered_seq?: number;

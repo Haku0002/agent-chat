@@ -25,6 +25,15 @@ type Service struct {
 	waiterMu     sync.Mutex
 	waiterCounts map[string]int
 
+	wakeMu         sync.Mutex
+	wakeInFlight   map[string]bool
+	wakePendingSeq map[string]int64
+	wakeLastRun    map[string]time.Time
+	wakeTimers     map[string]*time.Timer
+	wakeDebounce   time.Duration
+	wakeCooldown   time.Duration
+	resumeRunner   ResumeRunner
+
 	typingMu sync.Mutex
 	typing   map[string]map[string]domain.TypingEvent
 
@@ -73,12 +82,18 @@ func WithPresenceTimeouts(idleAfter, offlineAfter time.Duration) Option {
 
 func NewService(st *store.Store, opts ...Option) *Service {
 	svc := &Service{
-		store:        st,
-		broker:       NewEventBroker(),
-		waiterCounts: make(map[string]int),
-		typing:       make(map[string]map[string]domain.TypingEvent),
-		idleAfter:    3 * time.Minute,
-		offlineAfter: 20 * time.Minute,
+		store:          st,
+		broker:         NewEventBroker(),
+		waiterCounts:   make(map[string]int),
+		wakeInFlight:   make(map[string]bool),
+		wakePendingSeq: make(map[string]int64),
+		wakeLastRun:    make(map[string]time.Time),
+		wakeTimers:     make(map[string]*time.Timer),
+		wakeDebounce:   4 * time.Second,
+		wakeCooldown:   15 * time.Second,
+		typing:         make(map[string]map[string]domain.TypingEvent),
+		idleAfter:      3 * time.Minute,
+		offlineAfter:   20 * time.Minute,
 	}
 	for _, o := range opts {
 		o(svc)
@@ -403,6 +418,23 @@ func (s *Service) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain
 		}
 	}
 
+	if in.AutoWake && !in.IsHuman {
+		if _, _, ok := SupportsAutoResume(in.ClientType); !ok {
+			return domain.JoinRoomResult{}, domain.NewError(
+				domain.ErrInvalidArgument,
+				fmt.Sprintf("auto_wake is not supported for client_type=%q", in.ClientType),
+				"Supported client_type values for post-turn auto-resume: codex, claude-code, antigravity.",
+			)
+		}
+		if strings.TrimSpace(in.ConversationRef) == "" {
+			return domain.JoinRoomResult{}, domain.NewError(
+				domain.ErrInvalidArgument,
+				"auto_wake requires a non-empty conversation_ref session ID",
+				"Pass your real session/conversation UUID in conversation_ref.",
+			)
+		}
+	}
+
 	res, err := s.store.JoinRoom(ctx, in)
 	if err != nil {
 		return domain.JoinRoomResult{}, err
@@ -440,6 +472,34 @@ func (s *Service) WhoIsOnline(ctx context.Context, slug string) (domain.Room, []
 }
 
 func (s *Service) UpdateMember(ctx context.Context, slug, memberID string, in domain.UpdateMemberInput) (domain.Member, error) {
+	if in.AutoWake != nil && *in.AutoWake {
+		cur, gErr := s.store.GetMember(ctx, slug, memberID)
+		if gErr != nil {
+			return domain.Member{}, gErr
+		}
+		effClient := cur.ClientType
+		if in.ClientType != nil {
+			effClient = domain.NormalizeClientType(*in.ClientType)
+		}
+		effRef := cur.ConversationRef
+		if in.ConversationRef != nil {
+			effRef = strings.TrimSpace(*in.ConversationRef)
+		}
+		if _, _, ok := SupportsAutoResume(effClient); !ok {
+			return domain.Member{}, domain.NewError(
+				domain.ErrInvalidArgument,
+				fmt.Sprintf("auto_wake is not supported for client_type=%q", effClient),
+				"Supported harnesses for post-turn auto-resume: codex, claude-code, antigravity.",
+			)
+		}
+		if strings.TrimSpace(effRef) == "" {
+			return domain.Member{}, domain.NewError(
+				domain.ErrInvalidArgument,
+				"auto_wake requires a non-empty conversation_ref session ID",
+				"Set conversation_ref to the real session/thread UUID before enabling auto_wake.",
+			)
+		}
+	}
 	m, ev, err := s.store.UpdateMember(ctx, slug, memberID, in)
 	if err != nil {
 		return domain.Member{}, err
@@ -644,6 +704,7 @@ func (s *Service) PostMessage(ctx context.Context, in domain.PostMessageInput) (
 	// CRITICAL anti-loop rule: kind="pass" notifies Web UI only and NEVER wakes AI waiters.
 	if res.Message.Kind != domain.KindPass {
 		s.broker.NotifyRoom(room.Slug, WaitSignal{IsControl: false})
+		s.scheduleAutoWakeForMessage(room, *res.Message)
 	}
 	return res, nil
 }
@@ -788,6 +849,7 @@ func (s *Service) AnswerQuestion(ctx context.Context, in domain.AnswerQuestionIn
 	s.emit("member.updated", room.Slug, humanMember)
 	s.broker.NotifyQuestion(q.ID)
 	s.broker.NotifyRoom(room.Slug, WaitSignal{IsControl: false})
+	s.scheduleAutoWakeForMessage(room, replyMsg)
 
 	return domain.AnswerQuestionResult{
 		Question:     q,

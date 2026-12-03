@@ -25,7 +25,7 @@ func InitializeResult(requestedVersion string) map[string]any {
 	return map[string]any{
 		"protocolVersion": ver,
 		"capabilities": map[string]any{
-			"tools":     map[string]any{"listChanged": false},
+			"tools":     map[string]any{"listChanged": true},
 			"resources": map[string]any{"subscribe": true, "listChanged": true},
 			"prompts":   map[string]any{"listChanged": false},
 		},

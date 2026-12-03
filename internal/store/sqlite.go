@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS members (
     status           TEXT NOT NULL DEFAULT 'online'
                      CHECK (status IN ('online', 'listening', 'thinking', 'working', 'idle', 'offline')),
     muted              INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+    auto_wake          INTEGER NOT NULL DEFAULT 0 CHECK (auto_wake IN (0, 1)),
     removed            INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
     last_read_seq      INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
     last_delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_delivered_seq >= 0),
@@ -239,6 +240,12 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 		}
 	}
 
+	if !memberCols["auto_wake"] {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE members ADD COLUMN auto_wake INTEGER NOT NULL DEFAULT 0 CHECK (auto_wake IN (0, 1))`); err != nil {
+			return fmt.Errorf("add auto_wake column: %w", err)
+		}
+	}
+
 	// Ensure existing databases allow status='working' in members.status CHECK constraint.
 	var membersDDL sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='members'`).Scan(&membersDDL); err != nil {
@@ -286,6 +293,7 @@ func migrateMembersWorkingStatus(ctx context.Context, db *sql.DB) error {
 			status             TEXT NOT NULL DEFAULT 'online'
 			                   CHECK (status IN ('online', 'listening', 'thinking', 'working', 'idle', 'offline')),
 			muted              INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+			auto_wake          INTEGER NOT NULL DEFAULT 0 CHECK (auto_wake IN (0, 1)),
 			removed            INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
 			last_read_seq      INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0),
 			last_delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_delivered_seq >= 0),
@@ -299,12 +307,12 @@ func migrateMembersWorkingStatus(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO members_new (
 			member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-			conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+			conversation_ref, workspace, status, muted, auto_wake, removed, last_read_seq, last_delivered_seq,
 			mcp_session_id, joined_at, last_seen_at
 		)
 		SELECT
 			member_id, room_slug, agent_id, display_name, is_human, role, client_type,
-			conversation_ref, workspace, status, muted, removed, last_read_seq, last_delivered_seq,
+			conversation_ref, workspace, status, muted, auto_wake, removed, last_read_seq, last_delivered_seq,
 			mcp_session_id, joined_at, last_seen_at
 		FROM members
 	`); err != nil {

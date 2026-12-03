@@ -862,3 +862,62 @@ func TestAPIJoinByCodeAndWorkspaceMatch(t *testing.T) {
 		t.Fatalf("expected MCP join_room by join_code to resolve #billing, got %s err=%v", mcpJoinText, err)
 	}
 }
+
+func TestAPIAutoWakeAndToolsListChangedCapability(t *testing.T) {
+	ts, svc := newTestServer(t, "")
+	ctx := context.Background()
+
+	// 1. Verify MCP initialize advertises tools.listChanged = true.
+	_, initOut := mcpCall(t, ts.URL, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	caps := initOut["result"].(map[string]any)["capabilities"].(map[string]any)
+	toolsCap := caps["tools"].(map[string]any)
+	if toolsCap["listChanged"] != true {
+		t.Fatalf("expected capabilities.tools.listChanged=true, got %+v", caps)
+	}
+
+	// 2. Join a codex member and toggle auto_wake via PATCH + check POST /wake while working returns already_active.
+	joined, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Test",
+		ClientType:      "codex",
+		ConversationRef: "01999999-aaaa-7bbb-8ccc-dddddddddddd",
+	})
+	if err != nil {
+		t.Fatalf("join codex: %v", err)
+	}
+	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/rooms/general/members/"+joined.Member.MemberID, bytes.NewBufferString(`{"auto_wake":true}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH auto_wake failed: resp=%v err=%v", patchResp, err)
+	}
+	var patchOut struct {
+		Member domain.Member `json:"member"`
+	}
+	if err := json.NewDecoder(patchResp.Body).Decode(&patchOut); err != nil || !patchOut.Member.AutoWake {
+		t.Fatalf("expected auto_wake=true after PATCH, got %+v err=%v", patchOut, err)
+	}
+	_ = patchResp.Body.Close()
+
+	// Mark working and call POST /wake without force -> 200 with woken=false, status=already_active.
+	if _, err := svc.SetStatus(ctx, "general", joined.Member.MemberID, domain.StatusWorking); err != nil {
+		t.Fatalf("set working: %v", err)
+	}
+	wakeResp, err := http.Post(ts.URL+"/api/v1/rooms/general/members/"+joined.Member.MemberID+"/wake", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || wakeResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST wake failed: resp=%v err=%v", wakeResp, err)
+	}
+	var wakeOut domain.WakeMemberResult
+	if err := json.NewDecoder(wakeResp.Body).Decode(&wakeOut); err != nil {
+		t.Fatalf("decode wakeOut: %v", err)
+	}
+	_ = wakeResp.Body.Close()
+	if wakeOut.Woken || wakeOut.Status != "already_active" {
+		t.Fatalf("expected woken=false already_active while working, got %+v", wakeOut)
+	}
+}

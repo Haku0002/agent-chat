@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  BellRing,
   Check,
   Copy,
   FolderGit2,
@@ -11,12 +12,14 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from "lucide-react";
 import {
   type Member,
   type Room,
   buildQuickJoinCommand,
   getClientVisual,
+  supportsAutoResume,
 } from "../types/domain";
 
 const STATUS_LABELS: Record<Member["status"], string> = {
@@ -37,8 +40,9 @@ interface MembersPanelProps {
   onUpdateNickname: (nickname: string) => Promise<void>;
   onUpdateMember: (
     memberId: string,
-    patch: { display_name?: string; role?: string; muted?: boolean },
+    patch: { display_name?: string; role?: string; muted?: boolean; auto_wake?: boolean },
   ) => Promise<void>;
+  onWakeMember: (memberId: string) => Promise<void>;
   onRemoveMember: (memberId: string) => Promise<void>;
   onOpenConnect: () => void;
   onNotify: (msg: string) => void;
@@ -52,12 +56,14 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
   onCloseMobile,
   onUpdateNickname,
   onUpdateMember,
+  onWakeMember,
   onRemoveMember,
   onOpenConnect,
   onNotify,
 }) => {
   const roomSlug = room.slug;
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [wakingId, setWakingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editRole, setEditRole] = useState("");
   const [editingNickname, setEditingNickname] = useState(false);
@@ -339,6 +345,39 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                             </button>
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {supportsAutoResume(m.client_type) && m.conversation_ref && (
+                      <div className="member-wake-row">
+                        <button
+                          type="button"
+                          className={m.auto_wake ? "member-wake-btn active" : "member-wake-btn"}
+                          title={
+                            m.auto_wake
+                              ? "已开启回合结束后自动续接唤醒（收到 @提及/人类消息且空闲时自动 resume 原会话）"
+                              : "点击开启回合结束后自动续接唤醒（适合 Codex / Claude Code 结束后自动接回原会话）"
+                          }
+                          onClick={() => void onUpdateMember(m.member_id, { auto_wake: !m.auto_wake })}
+                        >
+                          <Zap size={11} />
+                          <span>{m.auto_wake ? "自动唤醒：开" : "自动唤醒：关"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="member-wake-btn"
+                          disabled={wakingId === m.member_id || m.muted}
+                          title={`立即按原会话 ID (${m.conversation_ref}) 续接唤醒 ${m.display_name}`}
+                          onClick={() => {
+                            setWakingId(m.member_id);
+                            void onWakeMember(m.member_id).finally(() =>
+                              setWakingId((cur) => (cur === m.member_id ? null : cur)),
+                            );
+                          }}
+                        >
+                          <BellRing size={11} />
+                          <span>{wakingId === m.member_id ? "唤醒中..." : "立即唤醒"}</span>
+                        </button>
                       </div>
                     )}
 

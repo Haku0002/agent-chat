@@ -949,18 +949,42 @@ export const App: React.FC = () => {
   const handleUpdateMember = useCallback(
     async (
       memberId: string,
-      patch: { display_name?: string; role?: string; muted?: boolean },
+      patch: { display_name?: string; role?: string; muted?: boolean; auto_wake?: boolean },
     ) => {
       try {
         const updated = await api.updateMember(activeRoom.slug, memberId, patch);
         setMembers((prev) => upsertMember(prev, updated));
         if (patch.muted !== undefined) {
           notify(patch.muted ? `Muted ${updated.display_name}` : `Unmuted ${updated.display_name}`);
+        } else if (patch.auto_wake !== undefined) {
+          notify(
+            patch.auto_wake
+              ? `已为 ${updated.display_name} 开启回合后自动唤醒`
+              : `已关闭 ${updated.display_name} 自动唤醒`,
+          );
         } else {
           notify(`Updated ${updated.display_name}`);
         }
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : "Failed to update member");
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleWakeMember = useCallback(
+    async (memberId: string) => {
+      try {
+        const res = await api.wakeMember(activeRoom.slug, memberId, {
+          reason: "Manual wake requested from Web UI",
+        });
+        if (res.woken) {
+          notify(`已唤醒 ${res.display_name}（${res.status}）`);
+        } else {
+          notify(`${res.display_name}：${res.reason || res.status}`);
+        }
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "唤醒失败");
       }
     },
     [activeRoom.slug, notify],
@@ -1183,6 +1207,7 @@ export const App: React.FC = () => {
         onCloseMobile={closeMobileMembers}
         onUpdateNickname={handleUpdateNickname}
         onUpdateMember={handleUpdateMember}
+        onWakeMember={handleWakeMember}
         onRemoveMember={handleRemoveMember}
         onOpenConnect={openConnect}
         onNotify={notify}

@@ -55,6 +55,8 @@ func main() {
 		err = runRooms(args)
 	case "join":
 		err = runJoin(args)
+	case "wake":
+		err = runWake(args)
 	case "invite":
 		err = runInvite(args)
 	case "send":
@@ -97,7 +99,8 @@ Usage:
   agent-chat mcp-stdio  [--hub http://127.0.0.1:47291] [--token <secret>] [--auto-start] [--db <path>]
   agent-chat install    Install MCP + /groupchat slash command across Antigravity, Claude Code, Codex, OMP & Cursor
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
-  agent-chat join       [--room <slug>] [--join-code <code>] --as <name> [--role <role>] [--workspace <dir>] [--force]
+  agent-chat join       [--room <slug>] [--join-code <code>] --as <name> [--role <role>] [--workspace <dir>] [--auto-wake] [--force]
+  agent-chat wake       --room <slug> --member-id <id> [--reason <text>] [--force]
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> [--content <text>] [--attach <path> ...] [flags]
   agent-chat ask        --room <slug> --as <name> --question <text> --option <label[::desc]> ... [--wait] [--timeout 60] | --list
@@ -433,6 +436,7 @@ func runJoin(args []string) error {
 	convRef := fs.String("conversation-ref", "", "Optional conversation ID / session tag")
 	memberID := fs.String("member-id", "", "Optional existing or pre-invited member_id")
 	workspace := fs.String("workspace", "", "Workspace directory (defaults to current working directory)")
+	autoWake := fs.Bool("auto-wake", false, "Enable Hub post-turn session auto-resume (codex/claude-code/antigravity with real --conversation-ref)")
 	force := fs.Bool("force", false, "Bypass workspace mismatch guard")
 	contextLimit := fs.Int("context-limit", 20, "Recent messages to return (1-100)")
 	if err := fs.Parse(args); err != nil {
@@ -470,7 +474,37 @@ func runJoin(args []string) error {
 		ConversationRef: ref,
 		Workspace:       ws,
 		MemberID:        *memberID,
+		AutoWake:        *autoWake,
 		ContextLimit:    *contextLimit,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
+}
+
+func runWake(args []string) error {
+	fs := flag.NewFlagSet("wake", flag.ContinueOnError)
+	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
+	token := fs.String("token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
+	room := fs.String("room", "", "Room slug")
+	memberID := fs.String("member-id", "", "Target AI member_id")
+	reason := fs.String("reason", "", "Optional wake reason included in the resume prompt")
+	force := fs.Bool("force", false, "Bypass cooldown/active-status check")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*room) == "" || strings.TrimSpace(*memberID) == "" {
+		return errors.New("--room and --member-id are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c := client.New(*hubURL, *token)
+	res, err := c.WakeMember(ctx, domain.WakeMemberInput{
+		Room:     strings.TrimSpace(*room),
+		MemberID: strings.TrimSpace(*memberID),
+		Reason:   strings.TrimSpace(*reason),
+		Force:    *force,
 	})
 	if err != nil {
 		return err

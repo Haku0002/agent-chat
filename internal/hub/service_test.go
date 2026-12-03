@@ -686,3 +686,204 @@ func TestJoinRoomWorkspaceGuardAndJoinCodes(t *testing.T) {
 		t.Fatalf("expected new rotated join_code to resolve #mobile, got res=%+v err=%v", res, err)
 	}
 }
+
+func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "autowake.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	type wakeCall struct {
+		harness string
+		convRef string
+		prompt  string
+	}
+	calls := make(chan wakeCall, 8)
+	releaseFirst := make(chan struct{})
+	firstBlocked := make(chan struct{}, 1)
+	callCount := 0
+
+	svc := hub.NewService(
+		st,
+		hub.WithWakeTimings(40*time.Millisecond, 20*time.Millisecond),
+		hub.WithResumeRunner(func(rCtx context.Context, harness string, room domain.Room, member domain.Member, prompt string) (int, func() error, error) {
+			callCount++
+			n := callCount
+			calls <- wakeCall{harness: harness, convRef: member.ConversationRef, prompt: prompt}
+			return 1000 + n, func() error {
+				if n == 1 {
+					select {
+					case firstBlocked <- struct{}{}:
+					default:
+					}
+					<-releaseFirst
+				}
+				return nil
+			}, nil
+		}),
+	)
+
+	// Unsupported harness or missing conversation_ref rejected on join_room(auto_wake=true).
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "BadHarness",
+		ClientType:      "cli",
+		ConversationRef: "abc-123",
+		AutoWake:        true,
+	}); err == nil {
+		t.Fatalf("expected auto_wake=true error for unsupported client_type")
+	}
+	if _, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:       "general",
+		AgentName:  "NoSession",
+		ClientType: "codex",
+		AutoWake:   true,
+	}); err == nil {
+		t.Fatalf("expected auto_wake=true error when conversation_ref is empty")
+	}
+
+	// Join Codex member with auto_wake=true and real session UUID.
+	codexJoin, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Reviewer",
+		ClientType:      "codex",
+		ConversationRef: "01999999-1111-7222-8333-444444444444",
+		Workspace:       `D:\work\demo`,
+		AutoWake:        true,
+	})
+	if err != nil {
+		t.Fatalf("join codex with auto_wake: %v", err)
+	}
+	if !codexJoin.Member.AutoWake {
+		t.Fatalf("expected auto_wake=true persisted on member")
+	}
+
+	// Peer member joins too.
+	peer, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Claude-Lead",
+		ClientType:      "omp",
+		ConversationRef: "omp-1",
+		Workspace:       `D:\work\demo`,
+	})
+	if err != nil {
+		t.Fatalf("join peer: %v", err)
+	}
+
+	// 1. Peer chat WITHOUT mentioning Codex-Reviewer must NOT trigger auto-wake.
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: peer.Member.MemberID,
+		Content:  "Just a note to myself",
+	}); err != nil {
+		t.Fatalf("post peer unmentioned: %v", err)
+	}
+	select {
+	case c := <-calls:
+		t.Fatalf("unexpected auto-wake on unmentioned peer message: %+v", c)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 2. Peer @mentions Codex-Reviewer while idle -> triggers auto-wake after debounce.
+	if _, err := svc.PostMessage(ctx, domain.PostMessageInput{
+		Room:     "general",
+		MemberID: peer.Member.MemberID,
+		Content:  "@Codex-Reviewer please check commit abc1234",
+	}); err != nil {
+		t.Fatalf("post peer mention: %v", err)
+	}
+	select {
+	case c := <-calls:
+		if c.harness != "codex" || c.convRef != "01999999-1111-7222-8333-444444444444" {
+			t.Fatalf("unexpected wake call: %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected auto-wake to fire on @mention")
+	}
+	<-firstBlocked
+
+	// 3. Single-flight: human message while wake #1 is in flight does NOT spawn overlap,
+	//    but queues a follow-up wake once wake #1 finishes with unread messages remaining.
+	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Also check edge case #2", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human while in flight: %v", err)
+	}
+	select {
+	case c := <-calls:
+		t.Fatalf("single-flight violated; overlapping wake fired: %+v", c)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	select {
+	case c := <-calls:
+		if c.harness != "codex" {
+			t.Fatalf("expected queued follow-up wake for codex, got %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected queued follow-up wake after first resume exited with unread human message")
+	}
+
+	// 4. Wait for follow-up to complete and mark read; active wait_for_messages must suppress auto-wake.
+	time.Sleep(80 * time.Millisecond)
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	waitStarted := make(chan struct{})
+	go func() {
+		close(waitStarted)
+		_, _ = svc.WaitForMessages(waitCtx, domain.WaitForMessagesInput{
+			Room:       "general",
+			MemberID:   codexJoin.Member.MemberID,
+			AfterSeq:   3,
+			TimeoutSec: 5,
+		})
+	}()
+	<-waitStarted
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && svc.Broker().ActiveWaiterCount() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := svc.PostHumanMessage(ctx, "general", "Owner", "Live ping while waiting", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human while waiting: %v", err)
+	}
+	// Mark read immediately as the live turn would, then verify no duplicate auto-wake fires.
+	_, _ = svc.MarkRead(ctx, "general", codexJoin.Member.MemberID, 4)
+	cancelWait()
+	select {
+	case c := <-calls:
+		t.Fatalf("auto-wake should not fire after live waiter/read handled message: %+v", c)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 5. Explicit manual WakeMember triggers resume cleanly when idle.
+	_, _ = svc.SetStatus(ctx, "general", codexJoin.Member.MemberID, domain.StatusIdle)
+	wakeRes, err := svc.WakeMember(ctx, domain.WakeMemberInput{
+		Room:     "general",
+		MemberID: codexJoin.Member.MemberID,
+		Reason:   "Manual nudge",
+		Force:    true,
+	})
+	if err != nil || !wakeRes.Woken || wakeRes.Harness != "codex" {
+		t.Fatalf("manual WakeMember failed: res=%+v err=%v", wakeRes, err)
+	}
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected manual WakeMember to invoke runner")
+	}
+
+	// 6. Paused room rejects manual WakeMember with ROOM_PAUSED.
+	paused := true
+	if _, err := svc.UpdateRoom(ctx, "general", domain.UpdateRoomInput{Paused: &paused}); err != nil {
+		t.Fatalf("pause room: %v", err)
+	}
+	if _, err := svc.WakeMember(ctx, domain.WakeMemberInput{
+		Room:     "general",
+		MemberID: codexJoin.Member.MemberID,
+		Force:    true,
+	}); err == nil {
+		t.Fatalf("expected ROOM_PAUSED on WakeMember in paused room")
+	}
+}
