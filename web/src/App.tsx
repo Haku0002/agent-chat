@@ -169,12 +169,12 @@ export const App: React.FC = () => {
   const pendingReadRef = useRef<{ slug: string; seq: number }>({ slug: "", seq: 0 });
   const lastSyncedReadRef = useRef<Record<string, number>>({});
 
-  const notify = useCallback((msg: string) => {
+  const notify = useCallback((msg: string, durationMs = 2400) => {
     setToast(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
 
   useEffect(() => {
@@ -413,6 +413,9 @@ export const App: React.FC = () => {
               setTypingTick(Date.now());
             }
           }
+          break;
+        case "member.wake_failed":
+          notify(`唤醒 ${ev.payload.display_name} 失败（#${ev.room_slug}）：${ev.payload.error}`, 7000);
           break;
         case "message.created":
           if (ev.room_slug === activeSlugRef.current) {
@@ -966,7 +969,7 @@ export const App: React.FC = () => {
           notify(`Updated ${updated.display_name}`);
         }
       } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : "Failed to update member");
+        notify(err instanceof Error ? err.message : "Failed to update member", 6000);
       }
     },
     [activeRoom.slug, notify],
@@ -981,10 +984,10 @@ export const App: React.FC = () => {
         if (res.woken) {
           notify(`已唤醒 ${res.display_name}（${res.status}）`);
         } else {
-          notify(`${res.display_name}：${res.reason || res.status}`);
+          notify(`${res.display_name}：${res.reason || res.status}`, 6500);
         }
       } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : "唤醒失败");
+        notify(err instanceof Error ? err.message : "唤醒失败", 6500);
       }
     },
     [activeRoom.slug, notify],

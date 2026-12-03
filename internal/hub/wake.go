@@ -3,10 +3,13 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -121,36 +124,14 @@ func (s *Service) defaultResumeRunner(
 		return 0, nil, domain.NewError(domain.ErrInvalidArgument, "workspace directory does not exist: "+workDir, "")
 	}
 
-	var (
-		args      []string
-		passStdin bool
-	)
-	switch normHarness {
-	case "codex":
-		// Pure ASCII args + UTF-8 prompt on stdin ('-'); inherits the user's configured
-		// approval/sandbox policy from ~/.codex/config.toml instead of forcing bypass flags.
-		args = []string{
-			"exec", "resume",
-			"--skip-git-repo-check",
-			"--all",
-			sessionID, "-",
+	var agySettingsJSON string
+	if normHarness == "antigravity" {
+		if diag := diagnoseAntigravityDesktopSession(sessionID, ""); diag != "" {
+			return 0, nil, errors.New(diag)
 		}
-		passStdin = true
-	case "claude-code":
-		// Inherits the user's configured permission mode by default.
-		args = []string{
-			"-p",
-			"--resume", sessionID,
-		}
-		passStdin = true
-	case "antigravity":
-		// Inherits the user's configured permission settings by default.
-		args = []string{
-			"-p",
-			"--resume", sessionID,
-			prompt,
-		}
+		agySettingsJSON = buildAntigravityMCPSettings("")
 	}
+	args, passStdin := buildResumeCommandArgs(normHarness, sessionID, prompt, agySettingsJSON)
 
 	cmd := wrapBatchCommandIfNeeded(ctx, binPath, args)
 	cmd.Dir = workDir
@@ -161,8 +142,16 @@ func (s *Service) defaultResumeRunner(
 		cmd.Stdin = strings.NewReader("")
 	}
 	// Always drain stdout/stderr so child processes never deadlock on OS pipe buffers.
-	cmd.Stdout = io.Discard
-	var stderrBuf limitedBuffer
+	var (
+		stdoutBuf limitedBuffer
+		stderrBuf limitedBuffer
+	)
+	if normHarness == "antigravity" {
+		stdoutBuf.max = 64 * 1024
+		cmd.Stdout = &stdoutBuf
+	} else {
+		cmd.Stdout = io.Discard
+	}
 	stderrBuf.max = 2048
 	cmd.Stderr = &stderrBuf
 
@@ -175,6 +164,9 @@ func (s *Service) defaultResumeRunner(
 	}
 	waitFn := func() error {
 		wErr := cmd.Wait()
+		if normHarness == "antigravity" {
+			return parseAntigravityJSONOutcome(stdoutBuf.String(), stderrBuf.String(), wErr, sessionID, "")
+		}
 		if wErr != nil {
 			if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
 				return fmt.Errorf("%w: %s", wErr, msg)
@@ -183,6 +175,222 @@ func (s *Service) defaultResumeRunner(
 		return wErr
 	}
 	return pid, waitFn, nil
+}
+
+func buildAntigravityPrintArgs(sessionID, prompt, settingsJSON string, dangerous bool) []string {
+	args := []string{"--output-format", "json"}
+	if dangerous {
+		args = append(args, "--dangerously-skip-permissions")
+	} else if strings.TrimSpace(settingsJSON) != "" {
+		args = append(args, "--settings="+strings.TrimSpace(settingsJSON))
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		args = append(args, "--resume="+strings.TrimSpace(sessionID))
+	}
+	// Attach '=' so prompts starting with '-' or spanning multiple lines never parse as flags or stray args.
+	args = append(args, "--print="+prompt)
+	return args
+}
+
+func buildResumeCommandArgs(normHarness, sessionID, prompt, agySettingsJSON string) ([]string, bool) {
+	switch normHarness {
+	case "codex":
+		// Pure ASCII args + UTF-8 prompt on stdin ('-'); inherits the user's configured
+		// approval/sandbox policy from ~/.codex/config.toml instead of forcing bypass flags.
+		return []string{
+			"exec", "resume",
+			"--skip-git-repo-check",
+			"--all",
+			sessionID, "-",
+		}, true
+	case "claude-code":
+		// Inherits the user's configured permission mode by default.
+		return []string{
+			"-p",
+			"--resume", sessionID,
+		}, true
+	case "antigravity":
+		return buildAntigravityPrintArgs(sessionID, prompt, agySettingsJSON, false), false
+	default:
+		return nil, false
+	}
+}
+
+func buildAntigravityMCPSettings(homeDir string) string {
+	if strings.TrimSpace(homeDir) == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(homeDir) == "" {
+			return ""
+		}
+	}
+	path := filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
+	raw := map[string]any{}
+	if data, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		if jErr := json.Unmarshal(data, &raw); jErr != nil {
+			return ""
+		}
+	}
+	perms := map[string]any{}
+	if existing, ok := raw["permissions"].(map[string]any); ok {
+		for k, v := range existing {
+			perms[k] = v
+		}
+	}
+	if hasRestrictedMCPRule(extractStringSlice(perms["deny"])) || hasRestrictedMCPRule(extractStringSlice(perms["ask"])) {
+		return ""
+	}
+	allow := extractStringSlice(perms["allow"])
+	for _, needed := range []string{"mcp(agent-chat)", "mcp(agent-chat/*)"} {
+		if !containsExactRule(allow, needed) {
+			allow = append(allow, needed)
+		}
+	}
+	perms["allow"] = allow
+	encoded, err := json.Marshal(map[string]any{"permissions": perms})
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func extractStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		if direct, ok := v.([]string); ok {
+			return append([]string(nil), direct...)
+		}
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func hasRestrictedMCPRule(rules []string) bool {
+	for _, r := range rules {
+		norm := strings.ToLower(strings.TrimSpace(r))
+		if norm == "mcp" || norm == "mcp(*)" || norm == "mcp(agent-chat)" || norm == "mcp(agent-chat/*)" {
+			return true
+		}
+	}
+	return false
+}
+
+func containsExactRule(rules []string, target string) bool {
+	t := strings.ToLower(strings.TrimSpace(target))
+	for _, r := range rules {
+		if strings.ToLower(strings.TrimSpace(r)) == t {
+			return true
+		}
+	}
+	return false
+}
+
+type agyJSONEnvelope struct {
+	Status        string `json:"status"`
+	Error         string `json:"error"`
+	DeniedActions []struct {
+		Action      string `json:"action"`
+		DisplayName string `json:"display_name"`
+	} `json:"denied_actions"`
+}
+
+func parseAntigravityJSONOutcome(rawStdout, rawStderr string, waitErr error, sessionID, homeDir string) error {
+	trimmedOut := strings.TrimSpace(rawStdout)
+	trimmedErr := strings.TrimSpace(rawStderr)
+
+	var env agyJSONEnvelope
+	parsed := trimmedOut != "" && json.Unmarshal([]byte(trimmedOut), &env) == nil
+
+	if len(env.DeniedActions) > 0 {
+		actions := make([]string, 0, len(env.DeniedActions))
+		for _, d := range env.DeniedActions {
+			if strings.TrimSpace(d.Action) != "" {
+				actions = append(actions, d.Action)
+			} else if strings.TrimSpace(d.DisplayName) != "" {
+				actions = append(actions, d.DisplayName)
+			}
+		}
+		detail := trimmedErr
+		if detail == "" {
+			detail = "headless agy run denied required tool permissions"
+		}
+		return fmt.Errorf("agy denied action(s) [%s]: %s", strings.Join(actions, ", "), detail)
+	}
+
+	if parsed && (strings.EqualFold(env.Status, "ERROR") || strings.TrimSpace(env.Error) != "") {
+		msg := strings.TrimSpace(env.Error)
+		if msg == "" {
+			msg = trimmedErr
+		}
+		if strings.Contains(strings.ToLower(msg), "not found") {
+			if diag := diagnoseAntigravityDesktopSession(sessionID, homeDir); diag != "" {
+				return errors.New(diag)
+			}
+		}
+		if waitErr != nil {
+			return fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return errors.New(msg)
+	}
+
+	if waitErr != nil {
+		msg := trimmedErr
+		if msg == "" {
+			msg = trimmedOut
+		}
+		if strings.Contains(strings.ToLower(msg), "not found") {
+			if diag := diagnoseAntigravityDesktopSession(sessionID, homeDir); diag != "" {
+				return errors.New(diag)
+			}
+		}
+		if msg != "" {
+			return fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return waitErr
+	}
+	return nil
+}
+
+func hasAntigravityConversationFile(dir, sessionID string) bool {
+	for _, ext := range []string{".db", ".pb"} {
+		st, err := os.Stat(filepath.Join(dir, sessionID+ext))
+		if err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// diagnoseAntigravityDesktopSession explains when an Antigravity conversation ID exists
+// only in the Desktop App / IDE store (~/.gemini/antigravity) and has not been imported
+// into the agy CLI store (~/.gemini/antigravity-cli).
+func diagnoseAntigravityDesktopSession(sessionID, homeDir string) string {
+	id := strings.TrimSpace(sessionID)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return ""
+	}
+	if strings.TrimSpace(homeDir) == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(homeDir) == "" {
+			return ""
+		}
+	}
+	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversations")
+	appDir := filepath.Join(homeDir, ".gemini", "antigravity", "conversations")
+	if !hasAntigravityConversationFile(cliDir, id) && hasAntigravityConversationFile(appDir, id) {
+		return fmt.Sprintf(
+			"Antigravity 桌面端/IDE 会话 (%s) 仅存在于 ~/.gemini/antigravity，未导入到 agy CLI（~/.gemini/antigravity-cli），无法由后台 CLI 直接唤醒。请在 Antigravity 原对话窗口发消息并保持后台运行 agent-chat wait --only-wake --until-wake 监听（或先在 agy 的 /resume -> Other 导入为 CLI 会话）。",
+			id,
+		)
+	}
+	return ""
 }
 
 type limitedBuffer struct {
@@ -339,7 +547,68 @@ func (s *Service) WakeMember(ctx context.Context, in domain.WakeMemberInput) (do
 		}
 	}
 
+	if s.resumeRunner == nil && normHarness == "antigravity" {
+		if diag := diagnoseAntigravityDesktopSession(member.ConversationRef, ""); diag != "" {
+			return domain.WakeMemberResult{
+				Woken:           false,
+				MemberID:        member.MemberID,
+				DisplayName:     member.DisplayName,
+				Harness:         normHarness,
+				ConversationRef: member.ConversationRef,
+				Status:          "desktop_app_session",
+				Reason:          diag,
+			}, nil
+		}
+	}
+
 	return s.launchMemberResume(ctx, room, member, nil, in.Reason, in.Force)
+}
+
+func (s *Service) validateAutoWakeConfig(clientType, conversationRef string) error {
+	normHarness, _, ok := SupportsAutoResume(clientType)
+	if !ok {
+		return domain.NewError(
+			domain.ErrInvalidArgument,
+			fmt.Sprintf("auto_wake is not supported for client_type=%q", clientType),
+			"Supported harnesses for post-turn auto-resume: codex, claude-code, antigravity.",
+		)
+	}
+	if strings.TrimSpace(conversationRef) == "" {
+		return domain.NewError(
+			domain.ErrInvalidArgument,
+			"auto_wake requires a non-empty conversation_ref session ID",
+			"Set conversation_ref to the real session/thread UUID before enabling auto_wake.",
+		)
+	}
+	if s.resumeRunner == nil && normHarness == "antigravity" {
+		if diag := diagnoseAntigravityDesktopSession(conversationRef, ""); diag != "" {
+			return domain.NewError(
+				domain.ErrInvalidArgument,
+				"Antigravity 桌面端/IDE 会话不支持从外部 auto_wake 自动唤醒",
+				diag,
+			)
+		}
+	}
+	return nil
+}
+
+func (s *Service) emitWakeFailed(roomSlug string, member domain.Member, normHarness string, err error) {
+	if err == nil {
+		return
+	}
+	errMsg := strings.TrimSpace(err.Error())
+	if len(errMsg) > 360 {
+		errMsg = errMsg[:357] + "..."
+	}
+	fmt.Fprintf(os.Stderr, "[AgentChat Wake] member=%s (%s) harness=%s failed: %s\n",
+		member.DisplayName, member.MemberID, normHarness, errMsg)
+	s.emit("member.wake_failed", roomSlug, map[string]any{
+		"member_id":        member.MemberID,
+		"display_name":     member.DisplayName,
+		"harness":          normHarness,
+		"conversation_ref": member.ConversationRef,
+		"error":            errMsg,
+	})
 }
 
 func (s *Service) launchMemberResume(
@@ -412,6 +681,7 @@ func (s *Service) launchMemberResume(
 		s.wakeMu.Lock()
 		delete(s.wakeInFlight, lockKey)
 		s.wakeMu.Unlock()
+		s.emitWakeFailed(room.Slug, member, normHarness, err)
 		return domain.WakeMemberResult{}, err
 	}
 
@@ -452,6 +722,8 @@ func (s *Service) launchMemberResume(
 		// and schedule the next eligible room cleanly without dropping any other room's pending seq.
 		if waitErr == nil {
 			s.scheduleNextPendingRoomWake(finishCtx, lockKey, member.ConversationRef)
+		} else {
+			s.emitWakeFailed(room.Slug, member, normHarness, waitErr)
 		}
 	}()
 

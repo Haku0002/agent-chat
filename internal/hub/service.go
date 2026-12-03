@@ -422,19 +422,8 @@ func (s *Service) JoinRoom(ctx context.Context, in domain.JoinRoomInput) (domain
 	}
 
 	if in.AutoWake && !in.IsHuman {
-		if _, _, ok := SupportsAutoResume(in.ClientType); !ok {
-			return domain.JoinRoomResult{}, domain.NewError(
-				domain.ErrInvalidArgument,
-				fmt.Sprintf("auto_wake is not supported for client_type=%q", in.ClientType),
-				"Supported client_type values for post-turn auto-resume: codex, claude-code, antigravity.",
-			)
-		}
-		if strings.TrimSpace(in.ConversationRef) == "" {
-			return domain.JoinRoomResult{}, domain.NewError(
-				domain.ErrInvalidArgument,
-				"auto_wake requires a non-empty conversation_ref session ID",
-				"Pass your real session/conversation UUID in conversation_ref.",
-			)
+		if err := s.validateAutoWakeConfig(in.ClientType, in.ConversationRef); err != nil {
+			return domain.JoinRoomResult{}, err
 		}
 	}
 
@@ -489,19 +478,8 @@ func (s *Service) UpdateMember(ctx context.Context, slug, memberID string, in do
 		if in.ConversationRef != nil {
 			effRef = strings.TrimSpace(*in.ConversationRef)
 		}
-		if _, _, ok := SupportsAutoResume(effClient); !ok {
-			return domain.Member{}, domain.NewError(
-				domain.ErrInvalidArgument,
-				fmt.Sprintf("auto_wake is not supported for client_type=%q", effClient),
-				"Supported harnesses for post-turn auto-resume: codex, claude-code, antigravity.",
-			)
-		}
-		if strings.TrimSpace(effRef) == "" {
-			return domain.Member{}, domain.NewError(
-				domain.ErrInvalidArgument,
-				"auto_wake requires a non-empty conversation_ref session ID",
-				"Set conversation_ref to the real session/thread UUID before enabling auto_wake.",
-			)
+		if err := s.validateAutoWakeConfig(effClient, effRef); err != nil {
+			return domain.Member{}, err
 		}
 	}
 	m, ev, err := s.store.UpdateMember(ctx, slug, memberID, in)

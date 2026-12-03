@@ -75,7 +75,7 @@ func (s *Service) spawnHarnessAgent(
 	case "omp":
 		args = []string{"-p", "--auto-approve", "--cwd", workDir, invitePrompt}
 	case "antigravity":
-		args = []string{"-p", "--dangerously-skip-permissions", invitePrompt}
+		args = buildAntigravityPrintArgs("", invitePrompt, "", true)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -87,7 +87,13 @@ func (s *Service) spawnHarnessAgent(
 	} else {
 		cmd.Stdin = strings.NewReader("")
 	}
-	cmd.Stdout = io.Discard
+	var stdoutBuf limitedBuffer
+	if normHarness == "antigravity" {
+		stdoutBuf.max = 64 * 1024
+		cmd.Stdout = &stdoutBuf
+	} else {
+		cmd.Stdout = io.Discard
+	}
 
 	var stderrBuf limitedBuffer
 	stderrBuf.max = 2048
@@ -102,8 +108,15 @@ func (s *Service) spawnHarnessAgent(
 	go func() {
 		defer cancel()
 		waitErr := cmd.Wait()
+		if normHarness == "antigravity" {
+			waitErr = parseAntigravityJSONOutcome(stdoutBuf.String(), stderrBuf.String(), waitErr, "", "")
+		} else if waitErr != nil {
+			if errMsg := strings.TrimSpace(stderrBuf.String()); errMsg != "" {
+				waitErr = fmt.Errorf("%w: %s", waitErr, errMsg)
+			}
+		}
 		if waitErr != nil {
-			errMsg := strings.TrimSpace(stderrBuf.String())
+			errMsg := strings.TrimSpace(waitErr.Error())
 			if len(errMsg) > 400 {
 				errMsg = errMsg[:400] + "..."
 			}
@@ -111,8 +124,8 @@ func (s *Service) spawnHarnessAgent(
 			failCtx, failCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer failCancel()
 			if cur, gErr := s.store.GetMember(failCtx, room.Slug, member.MemberID); gErr == nil && cur.Status == domain.StatusOffline {
-				note := fmt.Sprintf("[Summon status] %s (%s, pid %d) exited with error: %v %s",
-					member.DisplayName, normHarness, pid, waitErr, errMsg)
+				note := fmt.Sprintf("[Summon status] %s (%s, pid %d) failed: %s",
+					member.DisplayName, normHarness, pid, errMsg)
 				_, _ = s.PostMessage(failCtx, domain.PostMessageInput{
 					Room:     room.Slug,
 					MemberID: member.MemberID,

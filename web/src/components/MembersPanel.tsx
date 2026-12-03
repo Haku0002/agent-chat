@@ -356,7 +356,7 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                           title={
                             m.auto_wake
                               ? "已开启回合结束后自动续接唤醒（收到 @提及/人类消息且空闲时自动 resume 原会话）"
-                              : "点击开启回合结束后自动续接唤醒（适合 Codex / Claude Code 结束后自动接回原会话）"
+                              : "点击开启回合结束后自动续接唤醒（适合 Codex / Claude Code / Antigravity CLI agy；Antigravity 桌面端会话请使用后台 wait 监听）"
                           }
                           onClick={() => void onUpdateMember(m.member_id, { auto_wake: !m.auto_wake })}
                         >

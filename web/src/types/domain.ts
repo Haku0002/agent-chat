@@ -237,6 +237,14 @@ export interface TypingEvent {
   expires_at?: string;
 }
 
+export interface WakeFailedEvent {
+  member_id: string;
+  display_name: string;
+  harness?: string;
+  conversation_ref?: string;
+  error: string;
+}
+
 export type WSEvent =
   | { type: "snapshot"; ts: string; payload: { rooms: Room[] } }
   | { type: "room.created"; room_slug: string; ts: string; payload: Room }
@@ -246,6 +254,7 @@ export type WSEvent =
   | { type: "member.updated"; room_slug: string; ts: string; payload: Member }
   | { type: "member.removed"; room_slug: string; ts: string; payload: Member }
   | { type: "member.typing"; room_slug: string; ts: string; payload: TypingEvent }
+  | { type: "member.wake_failed"; room_slug: string; ts: string; payload: WakeFailedEvent }
   | { type: "message.created"; room_slug: string; ts: string; payload: Message }
   | { type: "message.updated"; room_slug: string; ts: string; payload: Message }
   | { type: "question.created"; room_slug: string; ts: string; payload: Question }
@@ -340,6 +349,15 @@ function isTypingEvent(v: unknown): v is TypingEvent {
   );
 }
 
+function isWakeFailedEvent(v: unknown): v is WakeFailedEvent {
+  return (
+    isRecord(v) &&
+    typeof v.member_id === "string" &&
+    typeof v.display_name === "string" &&
+    typeof v.error === "string"
+  );
+}
+
 function isQuestion(v: unknown): v is Question {
   return (
     isRecord(v) &&
@@ -380,6 +398,10 @@ export function parseWSEvent(raw: unknown): WSEvent | null {
       return isMember(payload) ? { type: "member.removed", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "member.typing":
       return isTypingEvent(payload) ? { type: "member.typing", room_slug: roomSlug, ts: raw.ts, payload } : null;
+    case "member.wake_failed":
+      return isWakeFailedEvent(payload)
+        ? { type: "member.wake_failed", room_slug: roomSlug, ts: raw.ts, payload }
+        : null;
     case "message.created":
       return isMessage(payload) ? { type: "message.created", room_slug: roomSlug, ts: raw.ts, payload } : null;
     case "message.updated":
