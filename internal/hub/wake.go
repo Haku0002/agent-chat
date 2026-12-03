@@ -375,7 +375,14 @@ func (s *Service) launchMemberResume(
 	}
 	if !bypassCooldown && s.wakeCooldown > 0 {
 		if last := s.wakeLastRun[lockKey]; !last.IsZero() && now.Sub(last) < s.wakeCooldown {
+			remaining := s.wakeCooldown - now.Sub(last)
+			if trigger != nil && trigger.Seq > s.wakePendingSeq[member.MemberID] {
+				s.wakePendingSeq[member.MemberID] = trigger.Seq
+			}
 			s.wakeMu.Unlock()
+			if trigger != nil {
+				s.scheduleSessionDrainTimer(lockKey, member.ConversationRef, remaining+10*time.Millisecond)
+			}
 			return domain.WakeMemberResult{
 				Woken:           false,
 				MemberID:        member.MemberID,
@@ -437,45 +444,14 @@ func (s *Service) launchMemberResume(
 			}
 		}
 
-		// Collect pending seqs across all room memberships sharing this conversation_ref.
-		siblings, _ := s.store.ListMembersByConversationRef(finishCtx, member.ConversationRef)
-		type pendingTarget struct {
-			member domain.Member
-			seq    int64
-		}
-		var pending []pendingTarget
 		s.wakeMu.Lock()
 		delete(s.wakeInFlight, lockKey)
-		for _, sib := range siblings {
-			if pSeq := s.wakePendingSeq[sib.MemberID]; pSeq > 0 {
-				delete(s.wakePendingSeq, sib.MemberID)
-				pending = append(pending, pendingTarget{member: sib, seq: pSeq})
-			}
-		}
-		if len(pending) == 0 {
-			if pSeq := s.wakePendingSeq[member.MemberID]; pSeq > 0 {
-				delete(s.wakePendingSeq, member.MemberID)
-				if fresh, mErr := s.store.GetMember(finishCtx, room.Slug, member.MemberID); mErr == nil {
-					pending = append(pending, pendingTarget{member: fresh, seq: pSeq})
-				}
-			}
-		}
 		s.wakeMu.Unlock()
 
-		// If new relevant messages arrived while this resume turn was running and remain unread,
-		// schedule one follow-up auto-wake check cleanly.
+		// Preserve all remaining per-room unread wake triggers (e.g. rooms B & C while A ran)
+		// and schedule the next eligible room cleanly without dropping any other room's pending seq.
 		if waitErr == nil {
-			for _, pt := range pending {
-				if pt.member.Removed || pt.member.Muted || !pt.member.AutoWake || pt.member.LastReadSeq >= pt.seq {
-					continue
-				}
-				if freshRoom, rErr := s.store.GetRoom(finishCtx, pt.member.RoomSlug); rErr == nil {
-					if msgs, rdErr := s.store.ReadMessages(finishCtx, domain.ReadMessagesInput{Room: pt.member.RoomSlug, AfterSeq: pt.seq - 1, Limit: 1}); rdErr == nil && len(msgs.Messages) > 0 {
-						s.scheduleAutoWakeForMember(freshRoom, pt.member, msgs.Messages[0])
-						break
-					}
-				}
-			}
+			s.scheduleNextPendingRoomWake(finishCtx, lockKey, member.ConversationRef)
 		}
 	}()
 
@@ -529,24 +505,75 @@ func (s *Service) scheduleAutoWakeForMember(room domain.Room, member domain.Memb
 	lockKey := sessionWakeKey(normHarness, member.ConversationRef)
 
 	s.wakeMu.Lock()
-	if s.wakeInFlight[lockKey] {
-		if trigger.Seq > s.wakePendingSeq[member.MemberID] {
-			s.wakePendingSeq[member.MemberID] = trigger.Seq
-		}
-		s.wakeMu.Unlock()
+	// Always retain the latest unread trigger seq per room membership so multi-room bursts
+	// (e.g. rooms B and C while room A is running or debouncing) are never lost.
+	if trigger.Seq > s.wakePendingSeq[member.MemberID] {
+		s.wakePendingSeq[member.MemberID] = trigger.Seq
+	}
+	inFlight := s.wakeInFlight[lockKey]
+	s.wakeMu.Unlock()
+	if inFlight {
 		return
 	}
-	// Replace any pending debounce timer for this session so rapid burst messages coalesce.
-	if prev, ok := s.wakeTimers[lockKey]; ok {
-		prev.Stop()
-	}
+
 	delay := s.wakeDebounce
 	if delay <= 0 {
 		delay = 4 * time.Second
 	}
-	memberID := member.MemberID
-	roomSlug := room.Slug
-	triggerCopy := trigger
+	s.scheduleSessionDrainTimer(lockKey, member.ConversationRef, delay)
+}
+
+func (s *Service) scheduleNextPendingRoomWake(ctx context.Context, lockKey, convRef string) {
+	siblings, err := s.store.ListMembersByConversationRef(ctx, convRef)
+	if err != nil || len(siblings) == 0 {
+		return
+	}
+	hasEligible := false
+	s.wakeMu.Lock()
+	for _, sib := range siblings {
+		pSeq := s.wakePendingSeq[sib.MemberID]
+		if pSeq <= 0 {
+			continue
+		}
+		if sib.Removed || sib.Muted || !sib.AutoWake || sib.LastReadSeq >= pSeq {
+			delete(s.wakePendingSeq, sib.MemberID)
+			continue
+		}
+		hasEligible = true
+	}
+	inFlight := s.wakeInFlight[lockKey]
+	lastRun := s.wakeLastRun[lockKey]
+	cooldown := s.wakeCooldown
+	debounce := s.wakeDebounce
+	s.wakeMu.Unlock()
+
+	if !hasEligible || inFlight {
+		return
+	}
+	delay := debounce
+	if delay <= 0 {
+		delay = 4 * time.Second
+	}
+	if cooldown > 0 && !lastRun.IsZero() {
+		if rem := cooldown - time.Since(lastRun); rem > delay {
+			delay = rem + 10*time.Millisecond
+		}
+	}
+	s.scheduleSessionDrainTimer(lockKey, convRef, delay)
+}
+
+func (s *Service) scheduleSessionDrainTimer(lockKey, convRef string, delay time.Duration) {
+	if delay <= 0 {
+		delay = 4 * time.Second
+	}
+	s.wakeMu.Lock()
+	if s.wakeInFlight[lockKey] {
+		s.wakeMu.Unlock()
+		return
+	}
+	if prev, ok := s.wakeTimers[lockKey]; ok {
+		prev.Stop()
+	}
 	s.wakeTimers[lockKey] = time.AfterFunc(delay, func() {
 		s.wakeMu.Lock()
 		delete(s.wakeTimers, lockKey)
@@ -555,26 +582,61 @@ func (s *Service) scheduleAutoWakeForMember(room domain.Room, member domain.Memb
 		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		// Re-check live state after quiet debounce window across ALL rooms sharing this session:
-		// ONLY auto-resume when the session is idle/offline (never while online/listening/thinking/working).
-		freshRoom, err := s.store.GetRoom(checkCtx, roomSlug)
-		if err != nil || freshRoom.Paused || freshRoom.Archived {
+		siblings, err := s.store.ListMembersByConversationRef(checkCtx, convRef)
+		if err != nil || len(siblings) == 0 {
 			return
 		}
-		if freshRoom.MaxAutoTurns > 0 && freshRoom.AutoTurnsUsed >= freshRoom.MaxAutoTurns {
+
+		// Snapshot pending seqs for this session without deleting any other rooms' pending entries.
+		type candidate struct {
+			member domain.Member
+			seq    int64
+		}
+		var eligible []candidate
+		s.wakeMu.Lock()
+		for _, sib := range siblings {
+			pSeq := s.wakePendingSeq[sib.MemberID]
+			if pSeq <= 0 {
+				continue
+			}
+			if sib.Removed || sib.Muted || !sib.AutoWake || sib.LastReadSeq >= pSeq {
+				delete(s.wakePendingSeq, sib.MemberID)
+				continue
+			}
+			eligible = append(eligible, candidate{member: sib, seq: pSeq})
+		}
+		s.wakeMu.Unlock()
+
+		for _, cand := range eligible {
+			freshRoom, rErr := s.store.GetRoom(checkCtx, cand.member.RoomSlug)
+			if rErr != nil || freshRoom.Paused || freshRoom.Archived {
+				continue
+			}
+			if freshRoom.MaxAutoTurns > 0 && freshRoom.AutoTurnsUsed >= freshRoom.MaxAutoTurns {
+				continue
+			}
+			if active, _ := s.isSessionActiveAcrossRooms(checkCtx, cand.member); active {
+				// Session is currently active in some room; clear only if already read, else keep pending.
+				return
+			}
+			msgs, rdErr := s.store.ReadMessages(checkCtx, domain.ReadMessagesInput{
+				Room:     cand.member.RoomSlug,
+				AfterSeq: cand.seq - 1,
+				Limit:    1,
+			})
+			if rdErr != nil || len(msgs.Messages) == 0 {
+				s.wakeMu.Lock()
+				if s.wakePendingSeq[cand.member.MemberID] <= cand.seq {
+					delete(s.wakePendingSeq, cand.member.MemberID)
+				}
+				s.wakeMu.Unlock()
+				continue
+			}
+			// Launch resume for THIS room only; remaining rooms stay in wakePendingSeq and will
+			// drain sequentially when this resume turn finishes.
+			_, _ = s.launchMemberResume(checkCtx, freshRoom, cand.member, &msgs.Messages[0], "auto_wake", false)
 			return
 		}
-		freshMember, err := s.store.GetMember(checkCtx, roomSlug, memberID)
-		if err != nil || freshMember.Removed || freshMember.Muted || !freshMember.AutoWake {
-			return
-		}
-		if active, _ := s.isSessionActiveAcrossRooms(checkCtx, freshMember); active {
-			return
-		}
-		if freshMember.LastReadSeq >= triggerCopy.Seq {
-			return
-		}
-		_, _ = s.launchMemberResume(checkCtx, freshRoom, freshMember, &triggerCopy, "auto_wake", false)
 	})
 	s.wakeMu.Unlock()
 }

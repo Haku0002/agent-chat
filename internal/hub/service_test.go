@@ -697,6 +697,7 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	type wakeCall struct {
+		room    string
 		harness string
 		convRef string
 		prompt  string
@@ -712,7 +713,7 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 		hub.WithResumeRunner(func(rCtx context.Context, harness string, room domain.Room, member domain.Member, prompt string) (int, func() error, error) {
 			callCount++
 			n := callCount
-			calls <- wakeCall{harness: harness, convRef: member.ConversationRef, prompt: prompt}
+			calls <- wakeCall{room: room.Slug, harness: harness, convRef: member.ConversationRef, prompt: prompt}
 			return 1000 + n, func() error {
 				if n == 1 {
 					select {
@@ -824,11 +825,14 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 	}
 	<-firstBlocked
 
-	// 3. Cross-room session single-flight: join the SAME conversation_ref in #room2,
-	//    mark #room2 member idle, and post human message in #room2 while wake #1 is running in #general.
-	//    Must NOT overlap because lock is scoped by conversation_ref!
+	// 3. Multi-room A/B/C queue preservation: join the SAME conversation_ref in #room2 AND #room3,
+	//    mark both idle, and post human messages in BOTH #room2 and #room3 while wake #1 runs in #general.
+	//    Must NOT overlap, AND after #general exits, BOTH #room2 AND #room3 must be drained sequentially!
 	if _, err := svc.CreateRoom(ctx, domain.CreateRoomInput{Slug: "room2", Title: "Room 2", Topic: "Second room"}); err != nil {
 		t.Fatalf("create room2: %v", err)
+	}
+	if _, err := svc.CreateRoom(ctx, domain.CreateRoomInput{Slug: "room3", Title: "Room 3", Topic: "Third room"}); err != nil {
+		t.Fatalf("create room3: %v", err)
 	}
 	codexRoom2, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
 		Room:            "room2",
@@ -841,10 +845,25 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join room2: %v", err)
 	}
+	codexRoom3, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "room3",
+		AgentName:       "Codex-Reviewer",
+		ClientType:      "codex",
+		ConversationRef: "01999999-1111-7222-8333-444444444444",
+		Workspace:       `D:\work\demo`,
+		AutoWake:        true,
+	})
+	if err != nil {
+		t.Fatalf("join room3: %v", err)
+	}
 	_, _ = svc.SetStatus(ctx, "room2", codexRoom2.Member.MemberID, domain.StatusIdle)
+	_, _ = svc.SetStatus(ctx, "room3", codexRoom3.Member.MemberID, domain.StatusIdle)
 
-	if _, err := svc.PostHumanMessage(ctx, "room2", "Owner", "Cross-room message while wake #1 in flight", domain.KindChat, nil, nil, "", "", nil); err != nil {
+	if _, err := svc.PostHumanMessage(ctx, "room2", "Owner", "Cross-room B while wake #1 in flight", domain.KindChat, nil, nil, "", "", nil); err != nil {
 		t.Fatalf("post human in room2 while in flight: %v", err)
+	}
+	if _, err := svc.PostHumanMessage(ctx, "room3", "Owner", "Cross-room C while wake #1 in flight", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post human in room3 while in flight: %v", err)
 	}
 	select {
 	case c := <-calls:
@@ -852,15 +871,19 @@ func TestAutoWakeLifecycleAndGuardrails(t *testing.T) {
 	case <-time.After(120 * time.Millisecond):
 	}
 
-	// Release wake #1 -> queued follow-up wake for #room2 fires cleanly once wake #1 exits.
+	// Release wake #1 -> BOTH room2 and room3 must wake sequentially without dropping room3!
 	close(releaseFirst)
-	select {
-	case c := <-calls:
-		if c.harness != "codex" {
-			t.Fatalf("expected queued cross-room follow-up wake for codex, got %+v", c)
+	drained := make(map[string]bool)
+	for i := 0; i < 2; i++ {
+		select {
+		case c := <-calls:
+			drained[c.room] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected both room2 and room3 to wake sequentially; got so far: %+v", drained)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected queued cross-room follow-up wake after wake #1 exited")
+	}
+	if !drained["room2"] || !drained["room3"] {
+		t.Fatalf("expected room2 AND room3 both woken, got %+v", drained)
 	}
 
 	// 4. Cross-room active suppression: if #room2 sibling is online, #general (even though idle) must NOT auto-wake.
