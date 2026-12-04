@@ -696,6 +696,20 @@ func (s *Store) SetMemberStatus(ctx context.Context, slug, memberID string, stat
 // mcp_session_id or revives an offline member back to online when tool calls like
 // read_messages(member_id=...) prove the caller is still active).
 func (s *Store) TouchMember(ctx context.Context, slug, memberID, sessionID string) (domain.Member, bool, error) {
+	return s.touchMemberLocked(ctx, slug, memberID, sessionID, true)
+}
+
+// BindMCPSessionIfOnline records the active MCP session ID for an already-online member
+// without reviving a member that has transitioned offline.
+func (s *Store) BindMCPSessionIfOnline(ctx context.Context, slug, memberID, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	_, _, err := s.touchMemberLocked(ctx, slug, memberID, sessionID, false)
+	return err
+}
+
+func (s *Store) touchMemberLocked(ctx context.Context, slug, memberID, sessionID string, reviveOffline bool) (domain.Member, bool, error) {
 	norm, err := domain.ValidateSlug(slug)
 	if err != nil {
 		return domain.Member{}, false, err
@@ -704,20 +718,30 @@ func (s *Store) TouchMember(ctx context.Context, slug, memberID, sessionID strin
 		return domain.Member{}, false, nil
 	}
 
-	m, err := s.GetMember(ctx, norm, memberID)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	row := s.writer.QueryRowContext(ctx, `SELECT `+memberSelectCols+` FROM members WHERE room_slug = ? AND member_id = ?`, norm, memberID)
+	m, err := scanMember(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Member{}, false, domain.NewError(domain.ErrMemberNotFound, "member not found in room", "Call join_room first to obtain a valid member_id.")
+	}
 	if err != nil {
-		return domain.Member{}, false, err
+		return domain.Member{}, false, fmt.Errorf("get member in touch: %w", err)
 	}
 	if m.Removed || m.IsHuman {
 		return m, false, nil
 	}
+	if m.Status == domain.StatusOffline && !reviveOffline {
+		return m, false, nil
+	}
+
 	nowTime := time.Now().UTC()
 	needSessionUpdate := sessionID != "" && m.MCPSessionID != sessionID
 	if m.Status != domain.StatusOffline && !needSessionUpdate && nowTime.Sub(m.LastSeenAt) < 15*time.Second {
 		return m, false, nil
 	}
 
-	s.writeMu.Lock()
 	now := formatTime(nowTime)
 	nextStatus := m.Status
 	statusChanged := false
@@ -729,14 +753,12 @@ func (s *Store) TouchMember(ctx context.Context, slug, memberID, sessionID strin
 	if sessionID != "" {
 		nextSID = sessionID
 	}
-	_, execErr := s.writer.ExecContext(ctx, `
+	if _, err := s.writer.ExecContext(ctx, `
 		UPDATE members
 		SET status = ?, mcp_session_id = ?, last_seen_at = ?
 		WHERE room_slug = ? AND member_id = ? AND removed = 0
-	`, string(nextStatus), nextSID, now, norm, memberID)
-	s.writeMu.Unlock()
-	if execErr != nil {
-		return domain.Member{}, false, fmt.Errorf("touch member: %w", execErr)
+	`, string(nextStatus), nextSID, now, norm, memberID); err != nil {
+		return domain.Member{}, false, fmt.Errorf("touch member: %w", err)
 	}
 	m.Status = nextStatus
 	m.MCPSessionID = nextSID
@@ -953,8 +975,15 @@ func (s *Store) ReapStaleMembers(ctx context.Context, activeWaiters, activeSessi
 				}
 			}
 			if next != "" && next != m.Status {
-				if _, err := s.writer.ExecContext(ctx, `UPDATE members SET status = ? WHERE member_id = ?`, string(next), m.MemberID); err != nil {
-					return err
+				if next == domain.StatusOffline {
+					if _, err := s.writer.ExecContext(ctx, `UPDATE members SET status = ?, mcp_session_id = '' WHERE member_id = ?`, string(next), m.MemberID); err != nil {
+						return err
+					}
+					m.MCPSessionID = ""
+				} else {
+					if _, err := s.writer.ExecContext(ctx, `UPDATE members SET status = ? WHERE member_id = ?`, string(next), m.MemberID); err != nil {
+						return err
+					}
 				}
 				m.Status = next
 				changed = append(changed, m)

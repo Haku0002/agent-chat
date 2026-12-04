@@ -713,7 +713,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			return wrapDomainErr(err), nil
 		}
 		if sessionID != "" && p.MemberID != "" {
-			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+			s.svc.BindMCPSessionIfOnline(ctx, p.Room, p.MemberID, sessionID)
 		}
 		return toolJSONResult(res, false), nil
 
@@ -779,7 +779,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			return wrapDomainErr(err), nil
 		}
 		if sessionID != "" && p.MemberID != "" {
-			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+			s.svc.BindMCPSessionIfOnline(ctx, p.Room, p.MemberID, sessionID)
 		}
 		return toolJSONResult(map[string]any{"ok": true, "member_id": m.MemberID, "last_read_seq": m.LastReadSeq}, false), nil
 
@@ -818,7 +818,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 			return wrapDomainErr(err), nil
 		}
 		if sessionID != "" && p.MemberID != "" {
-			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
+			s.svc.BindMCPSessionIfOnline(ctx, p.Room, p.MemberID, sessionID)
 		}
 		res, err := s.svc.AskUser(ctx, p)
 		if err != nil {

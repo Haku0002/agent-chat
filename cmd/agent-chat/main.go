@@ -1002,7 +1002,16 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 
 	backoff := 500 * time.Millisecond
 	disconnected := false
+	hasPolled := false
 	var lastTransientErr error
+
+	exitOfflineDisconnect := func(res domain.WaitForMessagesResult) error {
+		if !opts.Follow && len(res.Messages) == 0 && opts.Format == "json" {
+			return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
+		}
+		fmt.Fprintf(opts.Stderr, "[agent-chat] member set offline; monitor disconnected.\n")
+		return nil
+	}
 
 	cleanExit := func() error {
 		if noDeadline && autoJoined && memberID != "" && !disconnected {
@@ -1110,11 +1119,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			markConnected()
 		} else if !cursorResolved {
 			reqCtx, reqCancel := context.WithTimeout(reconnectCtx, 10*time.Second)
-			readRes, err := c.ReadMessages(reqCtx, opts.Room, client.ReadRequest{
-				MemberID: memberID,
-				Limit:    1,
-				MarkRead: false,
-			})
+			_, members, err := c.WhoIsOnline(reqCtx, opts.Room)
 			reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
 			reqCancel()
 			if err != nil {
@@ -1124,7 +1129,32 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 				}
 				continue
 			}
-			afterSeq = readRes.AfterSeq
+			var found *domain.Member
+			for i := range members {
+				if members[i].MemberID == memberID {
+					found = &members[i]
+					break
+				}
+			}
+			if found == nil {
+				notFoundErr := domain.NewError(domain.ErrMemberNotFound, "member not found in room", "Call join_room first to obtain a valid member_id.")
+				retry, retErr := handleError(notFoundErr, false)
+				if !retry {
+					return retErr
+				}
+				continue
+			}
+			if found.Removed {
+				return domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
+			}
+			if found.Status == domain.StatusOffline {
+				return domain.NewError(
+					domain.ErrMemberOffline,
+					"member is offline and monitoring is disconnected",
+					"Call join_room, read_messages(member_id=...), or set_status(status='online') to come back online before waiting.",
+				)
+			}
+			afterSeq = found.LastReadSeq
 			cursorResolved = true
 			markConnected()
 		}
@@ -1157,6 +1187,14 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 		reqTimedOut := errors.Is(reqCtx.Err(), context.DeadlineExceeded)
 		reqCancel()
 		if err != nil {
+			if hasPolled {
+				if de, ok := domain.AsError(err); ok && de.Code == domain.ErrMemberOffline {
+					return exitOfflineDisconnect(domain.WaitForMessagesResult{
+						RoomEvent: domain.RoomEventOffline,
+						Messages:  []domain.Message{},
+					})
+				}
+			}
 			retry, retErr := handleError(err, reqTimedOut)
 			if !retry {
 				return retErr
@@ -1164,6 +1202,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			continue
 		}
 
+		hasPolled = true
 		markConnected()
 
 		if res.RoomEvent != "" && (opts.Follow || opts.Format != "json") {
@@ -1216,11 +1255,7 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 			return domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
 		}
 		if res.RoomEvent == domain.RoomEventOffline {
-			if !opts.Follow && len(res.Messages) == 0 && opts.Format == "json" {
-				return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
-			}
-			fmt.Fprintf(opts.Stderr, "[agent-chat] member set offline; monitor disconnected.\n")
-			return nil
+			return exitOfflineDisconnect(res)
 		}
 
 		if !opts.Follow {

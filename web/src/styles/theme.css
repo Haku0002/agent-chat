@@ -588,6 +588,11 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.member-controls .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+
 .member-edit-form {
   margin-top: 7px;
   padding-top: 7px;

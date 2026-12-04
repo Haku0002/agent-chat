@@ -1647,10 +1647,19 @@ func TestOfflineCommandDisconnectsWaitAndListen(t *testing.T) {
 	waitForMemberStatus(t, binPath, hubURL, "general", "WaitBot", domain.StatusOffline)
 	waitForMemberStatus(t, binPath, hubURL, "general", "ListenBot", domain.StatusOffline)
 
-	// Calling wait again while offline must fail immediately with MEMBER_OFFLINE.
+	// Calling wait/listen again while offline (even without --after-seq) must fail immediately with MEMBER_OFFLINE
+	// and MUST NOT silently revive the member back to online.
 	if outAgain, err := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--member-id", joined.Member.MemberID, "--after-seq", "0", "--timeout", "2").CombinedOutput(); err == nil || !contains(string(outAgain), "MEMBER_OFFLINE") {
 		t.Fatalf("expected offline wait re-entry to fail with MEMBER_OFFLINE, err=%v out=%s", err, string(outAgain))
 	}
+	if outAutoCursor, err := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--member-id", joined.Member.MemberID, "--after-seq", "-1", "--timeout", "2").CombinedOutput(); err == nil || !contains(string(outAutoCursor), "MEMBER_OFFLINE") {
+		t.Fatalf("expected offline wait (--after-seq -1) to fail with MEMBER_OFFLINE without reviving, err=%v out=%s", err, string(outAutoCursor))
+	}
+	if outListen, err := exec.Command(binPath, "listen", "--hub", hubURL, "--room", "general", "--member-id", listenMember.MemberID, "--timeout", "2").CombinedOutput(); err == nil || !contains(string(outListen), "MEMBER_OFFLINE") {
+		t.Fatalf("expected offline listen re-entry to fail with MEMBER_OFFLINE without reviving, err=%v out=%s", err, string(outListen))
+	}
+	waitForMemberStatus(t, binPath, hubURL, "general", "WaitBot", domain.StatusOffline)
+	waitForMemberStatus(t, binPath, hubURL, "general", "ListenBot", domain.StatusOffline)
 }
 
 func contains(s, sub string) bool {

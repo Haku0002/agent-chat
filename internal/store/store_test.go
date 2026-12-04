@@ -749,6 +749,15 @@ CREATE TABLE messages (
 		t.Fatalf("expected disconnected member reaped to offline, got %+v", reapedOff)
 	}
 
+	// BindMCPSessionIfOnline must NOT revive an offline member.
+	if err := s.BindMCPSessionIfOnline(ctx, "general", jLive.Member.MemberID, "sess_should_not_revive"); err != nil {
+		t.Fatalf("BindMCPSessionIfOnline on offline member: %v", err)
+	}
+	stillOff, err := s.GetMember(ctx, "general", jLive.Member.MemberID)
+	if err != nil || stillOff.Status != domain.StatusOffline || stillOff.MCPSessionID != "" {
+		t.Fatalf("expected offline member unchanged by BindMCPSessionIfOnline, got %+v err=%v", stillOff, err)
+	}
+
 	// TouchMember revives offline member back to online & refreshes mcp_session_id.
 	revived, revivedChanged, err := s.TouchMember(ctx, "general", jLive.Member.MemberID, "sess_rebound_2")
 	if err != nil || !revivedChanged || revived.Status != domain.StatusOnline || revived.MCPSessionID != "sess_rebound_2" {

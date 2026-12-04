@@ -375,6 +375,14 @@ export const App: React.FC = () => {
         case "member.updated":
           if (ev.room_slug === activeSlugRef.current) {
             setMembers((prev) => upsertMember(prev, ev.payload));
+            if (ev.payload.status === "offline") {
+              setTypingMap((prev) => {
+                if (!prev[ev.payload.member_id]) return prev;
+                const next = { ...prev };
+                delete next[ev.payload.member_id];
+                return next;
+              });
+            }
             if (ev.payload.is_human && ev.payload.display_name && ev.payload.display_name !== "Human") {
               setHumanNickname((cur) => {
                 if (cur !== ev.payload.display_name) {

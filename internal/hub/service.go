@@ -134,6 +134,9 @@ func (s *Service) reapOnce(ctx context.Context) {
 	}
 	roomsTouched := make(map[string]struct{})
 	for _, m := range changed {
+		if m.Status == domain.StatusOffline {
+			s.onMemberWentOffline(m)
+		}
 		s.emit("member.updated", m.RoomSlug, m)
 		roomsTouched[m.RoomSlug] = struct{}{}
 		if !m.Status.IsActive() {
@@ -503,6 +506,7 @@ func (s *Service) RemoveMember(ctx context.Context, slug, memberID string) (doma
 		return domain.Member{}, err
 	}
 	s.ClearTyping(m.RoomSlug, m.MemberID)
+	s.cancelMemberPendingWake(m.MemberID)
 	s.emit("member.removed", m.RoomSlug, m)
 	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
 		s.emit("room.updated", r.Slug, r)
@@ -641,6 +645,13 @@ func (s *Service) TouchMember(ctx context.Context, slug, memberID, sessionID str
 			s.emit("room.updated", r.Slug, r)
 		}
 	}
+}
+
+func (s *Service) BindMCPSessionIfOnline(ctx context.Context, slug, memberID, sessionID string) {
+	if strings.TrimSpace(memberID) == "" || strings.TrimSpace(slug) == "" || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	_ = s.store.BindMCPSessionIfOnline(ctx, slug, memberID, sessionID)
 }
 
 func (s *Service) MarkRead(ctx context.Context, slug, memberID string, lastReadSeq int64) (domain.Member, error) {
