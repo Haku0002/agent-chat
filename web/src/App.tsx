@@ -976,10 +976,11 @@ export const App: React.FC = () => {
   );
 
   const handleWakeMember = useCallback(
-    async (memberId: string) => {
+    async (memberId: string, force = false) => {
       try {
         const res = await api.wakeMember(activeRoom.slug, memberId, {
           reason: "Manual wake requested from Web UI",
+          force,
         });
         if (res.woken) {
           notify(`已唤醒 ${res.display_name}（${res.status}）`);
@@ -988,6 +989,23 @@ export const App: React.FC = () => {
         }
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : "唤醒失败", 6500);
+      }
+    },
+    [activeRoom.slug, notify],
+  );
+
+  const handleSetMemberStatus = useCallback(
+    async (memberId: string, status: Member["status"]) => {
+      try {
+        const updated = await api.setMemberStatus(activeRoom.slug, memberId, status);
+        setMembers((prev) => upsertMember(prev, updated));
+        if (status === "offline") {
+          notify(`已将 ${updated.display_name} 设为离线（已断开其监听，群内消息不会唤醒）`, 4500);
+        } else {
+          notify(`${updated.display_name} 状态已更新为 ${status}`);
+        }
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : "更新成员状态失败", 6000);
       }
     },
     [activeRoom.slug, notify],
@@ -1210,6 +1228,7 @@ export const App: React.FC = () => {
         onCloseMobile={closeMobileMembers}
         onUpdateNickname={handleUpdateNickname}
         onUpdateMember={handleUpdateMember}
+        onSetMemberStatus={handleSetMemberStatus}
         onWakeMember={handleWakeMember}
         onRemoveMember={handleRemoveMember}
         onOpenConnect={openConnect}

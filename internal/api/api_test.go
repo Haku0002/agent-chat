@@ -416,6 +416,55 @@ func TestWorkingStatusPingSessionKeepaliveAndReadHeartbeat(t *testing.T) {
 	if err != nil || len(membersAfterPost) != 1 || membersAfterPost[0].Status != domain.StatusWorking {
 		t.Fatalf("expected status=working preserved across post_message, got %+v err=%v", membersAfterPost, err)
 	}
+
+	// Explicit MCP set_status(status="offline") transitions cleanly to offline, ignores subsequent
+	// MCP ping heartbeats, and rejects wait_for_messages with MEMBER_OFFLINE until back online.
+	_, offOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "set_status",
+			"arguments": map[string]any{
+				"room":      "general",
+				"member_id": joinRes.Member.MemberID,
+				"status":    "offline",
+			},
+		},
+	})
+	if offOut["error"] != nil {
+		t.Fatalf("set_status offline failed: %v", offOut)
+	}
+	_, pingAfterOff := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "__agentchat_hb",
+		"method":  "ping",
+	})
+	if pingAfterOff["error"] != nil {
+		t.Fatalf("ping after offline failed: %v", pingAfterOff)
+	}
+	_, membersAfterOff, err := svc.WhoIsOnline(ctx, "general")
+	if err != nil || len(membersAfterOff) != 1 || membersAfterOff[0].Status != domain.StatusOffline {
+		t.Fatalf("expected status=offline preserved across MCP ping, got %+v err=%v", membersAfterOff, err)
+	}
+	_, waitOffOut := mcpCall(t, ts.URL, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "wait_for_messages",
+			"arguments": map[string]any{
+				"room":        "general",
+				"member_id":   joinRes.Member.MemberID,
+				"after_seq":   1,
+				"timeout_sec": 1,
+			},
+		},
+	})
+	waitOffRaw, _ := json.Marshal(waitOffOut)
+	if !strings.Contains(string(waitOffRaw), "MEMBER_OFFLINE") {
+		t.Fatalf("expected wait_for_messages while offline to return MEMBER_OFFLINE, got %s", string(waitOffRaw))
+	}
 }
 
 func TestTypingIndicatorBroadcastAndClearOnPost(t *testing.T) {

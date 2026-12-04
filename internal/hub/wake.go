@@ -516,6 +516,16 @@ func (s *Service) WakeMember(ctx context.Context, in domain.WakeMemberInput) (do
 	if member.Muted {
 		return domain.WakeMemberResult{}, domain.NewError(domain.ErrMemberMuted, "member is muted", "Unmute the member before waking.")
 	}
+	if member.Status == domain.StatusOffline && !in.Force {
+		return domain.WakeMemberResult{
+			Woken:           false,
+			MemberID:        member.MemberID,
+			DisplayName:     member.DisplayName,
+			ConversationRef: member.ConversationRef,
+			Status:          "offline",
+			Reason:          "member is offline (messages/notes will not wake offline members; pass force=true to resume explicitly)",
+		}, nil
+	}
 
 	normHarness, _, ok := SupportsAutoResume(member.ClientType)
 	if !ok {
@@ -756,7 +766,7 @@ func (s *Service) scheduleAutoWakeForMessage(room domain.Room, msg domain.Messag
 		return
 	}
 	for _, m := range members {
-		if m.IsHuman || m.Removed || m.Muted || !m.AutoWake {
+		if m.IsHuman || m.Removed || m.Muted || !m.AutoWake || m.Status == domain.StatusOffline {
 			continue
 		}
 		if !messageMatchesWakeTarget(msg, m) {
@@ -795,6 +805,15 @@ func (s *Service) scheduleAutoWakeForMember(room domain.Room, member domain.Memb
 	s.scheduleSessionDrainTimer(lockKey, member.ConversationRef, delay)
 }
 
+func (s *Service) cancelMemberPendingWake(memberID string) {
+	if strings.TrimSpace(memberID) == "" {
+		return
+	}
+	s.wakeMu.Lock()
+	delete(s.wakePendingSeq, memberID)
+	s.wakeMu.Unlock()
+}
+
 func (s *Service) onMemberBecameIdle(ctx context.Context, m domain.Member) {
 	if m.IsHuman || strings.TrimSpace(m.ConversationRef) == "" {
 		return
@@ -821,7 +840,7 @@ func (s *Service) scheduleNextPendingRoomWake(ctx context.Context, lockKey, conv
 		if pSeq <= 0 {
 			continue
 		}
-		if sib.Removed || sib.Muted || !sib.AutoWake || sib.LastReadSeq >= pSeq {
+		if sib.Removed || sib.Muted || !sib.AutoWake || sib.Status == domain.StatusOffline || sib.LastReadSeq >= pSeq {
 			delete(s.wakePendingSeq, sib.MemberID)
 			continue
 		}
@@ -885,7 +904,7 @@ func (s *Service) scheduleSessionDrainTimer(lockKey, convRef string, delay time.
 			if pSeq <= 0 {
 				continue
 			}
-			if sib.Removed || sib.Muted || !sib.AutoWake || sib.LastReadSeq >= pSeq {
+			if sib.Removed || sib.Muted || !sib.AutoWake || sib.Status == domain.StatusOffline || sib.LastReadSeq >= pSeq {
 				delete(s.wakePendingSeq, sib.MemberID)
 				continue
 			}
@@ -899,6 +918,10 @@ func (s *Service) scheduleSessionDrainTimer(lockKey, convRef string, delay time.
 				continue
 			}
 			if freshRoom.MaxAutoTurns > 0 && freshRoom.AutoTurnsUsed >= freshRoom.MaxAutoTurns {
+				continue
+			}
+			if cand.member.Status == domain.StatusOffline {
+				s.cancelMemberPendingWake(cand.member.MemberID)
 				continue
 			}
 			if active, _ := s.isSessionActiveAcrossRooms(checkCtx, cand.member); active {

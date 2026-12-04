@@ -264,3 +264,135 @@ func TestWakeMemberDesktopPreflightAndWakeFailedEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineDisconnectsWaitersAndBlocksAutoWake(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "offline.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	wokeCount := 0
+	svc := NewService(
+		st,
+		WithWakeTimings(30*time.Millisecond, 30*time.Millisecond),
+		WithResumeRunner(func(rCtx context.Context, harness string, room domain.Room, member domain.Member, prompt string) (int, func() error, error) {
+			wokeCount++
+			return 999, func() error { return nil }, nil
+		}),
+	)
+
+	joined, err := svc.JoinRoom(ctx, domain.JoinRoomInput{
+		Room:            "general",
+		AgentName:       "Codex-Worker",
+		Role:            "worker",
+		ClientType:      "codex",
+		ConversationRef: "44444444-5555-6666-7777-888888888888",
+		AutoWake:        true,
+	})
+	if err != nil {
+		t.Fatalf("join codex worker: %v", err)
+	}
+
+	// 1. Active WaitForMessages waiter must exit immediately with RoomEventOffline when SetStatus(offline) is called,
+	//    without reverting status back to idle/online.
+	waitCh := make(chan domain.WaitForMessagesResult, 1)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		res, wErr := svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
+			Room:       "general",
+			MemberID:   joined.Member.MemberID,
+			AfterSeq:   0,
+			TimeoutSec: 15,
+		})
+		waitCh <- res
+		waitErrCh <- wErr
+	}()
+
+	// Wait until member is actively listening.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, gErr := st.GetMember(ctx, "general", joined.Member.MemberID)
+		if gErr == nil && m.Status == domain.StatusListening {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	offMember, err := svc.SetStatus(ctx, "general", joined.Member.MemberID, domain.StatusOffline)
+	if err != nil {
+		t.Fatalf("SetStatus(offline): %v", err)
+	}
+	if offMember.Status != domain.StatusOffline {
+		t.Fatalf("expected status=offline, got %s", offMember.Status)
+	}
+
+	select {
+	case res := <-waitCh:
+		wErr := <-waitErrCh
+		if wErr != nil {
+			t.Fatalf("expected clean WaitForMessages termination on offline, got %v", wErr)
+		}
+		if res.RoomEvent != domain.RoomEventOffline || len(res.Messages) != 0 {
+			t.Fatalf("expected room_event=offline with empty messages, got %+v", res)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("WaitForMessages did not terminate immediately on SetStatus(offline)")
+	}
+
+	// Wait past the 250ms WaitForMessages defer window to verify status stays offline.
+	time.Sleep(350 * time.Millisecond)
+	cur, err := st.GetMember(ctx, "general", joined.Member.MemberID)
+	if err != nil || cur.Status != domain.StatusOffline {
+		t.Fatalf("expected status to remain offline after waiter cleanup, got %+v err=%v", cur, err)
+	}
+
+	// 2. Subsequent WaitForMessages while offline must reject with ERR_MEMBER_OFFLINE.
+	if _, err := svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
+		Room:       "general",
+		MemberID:   joined.Member.MemberID,
+		AfterSeq:   0,
+		TimeoutSec: 1,
+	}); err == nil {
+		t.Fatalf("expected WaitForMessages while offline to fail with MEMBER_OFFLINE")
+	} else if de, ok := domain.AsError(err); !ok || de.Code != domain.ErrMemberOffline {
+		t.Fatalf("expected ErrMemberOffline, got %v", err)
+	}
+
+	// 3. Human posting notes + @Codex-Worker while offline MUST NOT trigger auto_wake.
+	if _, err := svc.PostHumanMessage(ctx, "general", "Haku", "Offline note 1 for later", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post note 1: %v", err)
+	}
+	if _, err := svc.PostHumanMessage(ctx, "general", "Haku", "@Codex-Worker note 2 while offline", domain.KindChat, nil, nil, "", "", nil); err != nil {
+		t.Fatalf("post note 2: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if wokeCount != 0 {
+		t.Fatalf("expected 0 auto-wakes while offline, got %d", wokeCount)
+	}
+
+	// 4. WakeMember without force=true must respect offline status.
+	wakeRes, err := svc.WakeMember(ctx, domain.WakeMemberInput{
+		Room:     "general",
+		MemberID: joined.Member.MemberID,
+	})
+	if err != nil || wakeRes.Woken || wakeRes.Status != "offline" {
+		t.Fatalf("expected non-forced WakeMember on offline to return status=offline, got res=%+v err=%v", wakeRes, err)
+	}
+
+	// 5. When the member later comes back online via ReadMessages(member_id=...), unread notes remain intact.
+	unreadRes, err := svc.ReadMessages(ctx, domain.ReadMessagesInput{
+		Room:     "general",
+		MemberID: joined.Member.MemberID,
+		MarkRead: true,
+	})
+	if err != nil || len(unreadRes.Messages) != 2 {
+		t.Fatalf("expected both offline notes unread on return, got count=%d err=%v", len(unreadRes.Messages), err)
+	}
+	revived, err := st.GetMember(ctx, "general", joined.Member.MemberID)
+	if err != nil || revived.Status != domain.StatusOnline {
+		t.Fatalf("expected member revived to online after ReadMessages, got %+v err=%v", revived, err)
+	}
+}

@@ -239,6 +239,21 @@ export const api = {
     );
   },
 
+  async setMemberStatus(
+    slug: string,
+    memberId: string,
+    status: Member["status"],
+  ): Promise<Member> {
+    const res = await request<{ member: Member }>(
+      `/api/v1/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}/status`,
+      {
+        method: "POST",
+        body: JSON.stringify({ status }),
+      },
+    );
+    return res.member;
+  },
+
   async removeMember(slug: string, memberId: string): Promise<void> {
     await request(
       `/api/v1/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}`,

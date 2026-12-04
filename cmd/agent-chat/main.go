@@ -57,6 +57,8 @@ func main() {
 		err = runJoin(args)
 	case "wake":
 		err = runWake(args)
+	case "set-status":
+		err = runSetStatus(args)
 	case "invite":
 		err = runInvite(args)
 	case "send":
@@ -101,6 +103,7 @@ Usage:
   agent-chat rooms      [list | create | update | archive | unarchive | pause | resume | export] [flags]
   agent-chat join       [--room <slug>] [--join-code <code>] --as <name> [--role <role>] [--workspace <dir>] [--auto-wake] [--force]
   agent-chat wake       --room <slug> --member-id <id> [--reason <text>] [--force]
+  agent-chat set-status --room <slug> --member-id <id> --status online|listening|thinking|working|idle|offline
   agent-chat invite     --room <slug> --agent <name> [--harness claude-code|codex|omp|antigravity] [--spawn]
   agent-chat send       --room <slug> --as <name> [--content <text>] [--attach <path> ...] [flags]
   agent-chat ask        --room <slug> --as <name> --question <text> --option <label[::desc]> ... [--wait] [--timeout 60] | --list
@@ -510,6 +513,29 @@ func runWake(args []string) error {
 		return err
 	}
 	return printJSON(res)
+}
+
+func runSetStatus(args []string) error {
+	fs := flag.NewFlagSet("set-status", flag.ContinueOnError)
+	hubURL := fs.String("hub", envOr([]string{"AGENTCHAT_HUB", "AGENTROOM_HUB"}, bridge.DefaultHubURL), "Hub base URL")
+	token := fs.String("token", envOr([]string{"AGENTCHAT_TOKEN", "AGENTROOM_TOKEN"}, ""), "Bearer token")
+	room := fs.String("room", domain.DefaultRoomSlug, "Room slug")
+	memberID := fs.String("member-id", "", "Target AI member_id")
+	status := fs.String("status", "", "Status: online|listening|thinking|working|idle|offline")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*memberID) == "" || strings.TrimSpace(*status) == "" {
+		return errors.New("--member-id and --status are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c := client.New(*hubURL, *token)
+	m, err := c.SetStatus(ctx, strings.TrimSpace(*room), strings.TrimSpace(*memberID), domain.MemberStatus(strings.TrimSpace(strings.ToLower(*status))))
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"member": m})
 }
 
 func runInvite(args []string) error {
@@ -1188,6 +1214,13 @@ func runWaitStream(ctx context.Context, opts streamOptions) error {
 
 		if res.RoomEvent == domain.RoomEventKicked {
 			return domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
+		}
+		if res.RoomEvent == domain.RoomEventOffline {
+			if !opts.Follow && len(res.Messages) == 0 && opts.Format == "json" {
+				return writeWaitResult(opts.Stdout, bw, opts.Format, res, memberID, opts.AsName, opts.OnlyWake)
+			}
+			fmt.Fprintf(opts.Stderr, "[agent-chat] member set offline; monitor disconnected.\n")
+			return nil
 		}
 
 		if !opts.Follow {

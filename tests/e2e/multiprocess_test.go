@@ -1553,6 +1553,106 @@ func TestCLIWaitIdleTimeoutWithMemberIDAndOnlyWake(t *testing.T) {
 	}
 }
 
+func TestOfflineCommandDisconnectsWaitAndListen(t *testing.T) {
+	binPath := buildBinary(t)
+	dbPath := filepath.Join(t.TempDir(), "offline-cli.db")
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	hubProc, hubURL := startHubProcess(t, binPath, addr, dbPath)
+	defer stopProcess(hubProc)
+
+	joinOut, err := exec.Command(binPath, "join", "--hub", hubURL, "--room", "general", "--as", "WaitBot", "--role", "waiter").CombinedOutput()
+	if err != nil {
+		t.Fatalf("join WaitBot: %v\n%s", err, string(joinOut))
+	}
+	var joined domain.JoinRoomResult
+	if err := json.Unmarshal(joinOut, &joined); err != nil {
+		t.Fatalf("unmarshal WaitBot join: %v", err)
+	}
+
+	waitCmd := exec.Command(binPath,
+		"wait",
+		"--hub", hubURL,
+		"--room", "general",
+		"--member-id", joined.Member.MemberID,
+		"--as", "WaitBot",
+		"--after-seq", "0",
+		"--only-wake",
+		"--until-wake",
+		"--timeout", "10",
+	)
+	var waitStdout, waitStderr bytes.Buffer
+	waitCmd.Stdout = &waitStdout
+	waitCmd.Stderr = &waitStderr
+	if err := waitCmd.Start(); err != nil {
+		t.Fatalf("start wait: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(waitCmd) })
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- waitCmd.Wait() }()
+
+	listenCmd := exec.Command(binPath,
+		"listen",
+		"--hub", hubURL,
+		"--room", "general",
+		"--as", "ListenBot",
+		"--only-wake",
+		"--timeout", "10",
+		"--format", "jsonl",
+	)
+	var listenStdout, listenStderr bytes.Buffer
+	listenCmd.Stdout = &listenStdout
+	listenCmd.Stderr = &listenStderr
+	if err := listenCmd.Start(); err != nil {
+		t.Fatalf("start listen: %v", err)
+	}
+	t.Cleanup(func() { stopProcess(listenCmd) })
+	listenDone := make(chan error, 1)
+	go func() { listenDone <- listenCmd.Wait() }()
+
+	waitForMemberStatus(t, binPath, hubURL, "general", "WaitBot", domain.StatusListening)
+	listenMember := waitForMemberStatus(t, binPath, hubURL, "general", "ListenBot", domain.StatusListening)
+
+	// Transition both members offline via CLI `set-status`.
+	for _, id := range []string{joined.Member.MemberID, listenMember.MemberID} {
+		out, sErr := exec.Command(binPath, "set-status", "--hub", hubURL, "--room", "general", "--member-id", id, "--status", "offline").CombinedOutput()
+		if sErr != nil {
+			t.Fatalf("set-status offline (%s) failed: %v\n%s", id, sErr, string(out))
+		}
+	}
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("wait did not exit cleanly on offline: %v\nstdout=%s\nstderr=%s", err, waitStdout.String(), waitStderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("wait did not stop immediately when set offline")
+	}
+
+	select {
+	case err := <-listenDone:
+		if err != nil {
+			t.Fatalf("listen did not exit cleanly on offline: %v\nstdout=%s\nstderr=%s", err, listenStdout.String(), listenStderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("listen did not stop immediately when set offline")
+	}
+
+	var wRes domain.WaitForMessagesResult
+	if err := json.Unmarshal(waitStdout.Bytes(), &wRes); err != nil || wRes.RoomEvent != domain.RoomEventOffline || len(wRes.Messages) != 0 {
+		t.Fatalf("expected wait JSON room_event=offline, got %+v err=%v raw=%s", wRes, err, waitStdout.String())
+	}
+
+	waitForMemberStatus(t, binPath, hubURL, "general", "WaitBot", domain.StatusOffline)
+	waitForMemberStatus(t, binPath, hubURL, "general", "ListenBot", domain.StatusOffline)
+
+	// Calling wait again while offline must fail immediately with MEMBER_OFFLINE.
+	if outAgain, err := exec.Command(binPath, "wait", "--hub", hubURL, "--room", "general", "--member-id", joined.Member.MemberID, "--after-seq", "0", "--timeout", "2").CombinedOutput(); err == nil || !contains(string(outAgain), "MEMBER_OFFLINE") {
+		t.Fatalf("expected offline wait re-entry to fail with MEMBER_OFFLINE, err=%v out=%s", err, string(outAgain))
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }

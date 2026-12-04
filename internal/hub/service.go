@@ -443,7 +443,7 @@ func (s *Service) LeaveRoom(ctx context.Context, slug, memberID string) (domain.
 	if err != nil {
 		return domain.Member{}, err
 	}
-	s.ClearTyping(m.RoomSlug, m.MemberID)
+	s.onMemberWentOffline(m)
 	s.emit("member.updated", m.RoomSlug, m)
 	if r, err := s.store.GetRoom(ctx, m.RoomSlug); err == nil {
 		s.emit("room.updated", r.Slug, r)
@@ -598,12 +598,15 @@ func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status d
 		return domain.Member{}, domain.NewError(
 			domain.ErrInvalidArgument,
 			"invalid status: "+string(status),
-			"Allowed values: online, listening, thinking, working, idle",
+			"Allowed values: online, listening, thinking, working, idle, offline",
 		)
 	}
 	m, changed, err := s.store.SetMemberStatus(ctx, slug, memberID, status)
 	if err != nil {
 		return domain.Member{}, err
+	}
+	if status == domain.StatusOffline {
+		s.onMemberWentOffline(m)
 	}
 	if changed {
 		s.emit("member.updated", m.RoomSlug, m)
@@ -615,6 +618,16 @@ func (s *Service) SetStatus(ctx context.Context, slug, memberID string, status d
 		s.onMemberBecameIdle(ctx, m)
 	}
 	return m, nil
+}
+
+func (s *Service) onMemberWentOffline(m domain.Member) {
+	s.ClearTyping(m.RoomSlug, m.MemberID)
+	s.cancelMemberPendingWake(m.MemberID)
+	s.broker.NotifyRoom(m.RoomSlug, WaitSignal{
+		IsControl:      true,
+		Event:          domain.RoomEventOffline,
+		TargetMemberID: m.MemberID,
+	})
 }
 
 func (s *Service) TouchMember(ctx context.Context, slug, memberID, sessionID string) {
@@ -646,6 +659,7 @@ func (s *Service) DisconnectMCPSession(ctx context.Context, sessionID string) {
 	}
 	roomsTouched := make(map[string]struct{})
 	for _, m := range affected {
+		s.onMemberWentOffline(m)
 		s.emit("member.updated", m.RoomSlug, m)
 		roomsTouched[m.RoomSlug] = struct{}{}
 	}
@@ -922,6 +936,16 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 	if member.Removed {
 		return domain.WaitForMessagesResult{}, domain.NewError(domain.ErrMemberRemoved, "you have been removed from this room", "")
 	}
+	if member.Status == domain.StatusOffline {
+		return domain.WaitForMessagesResult{}, domain.NewError(
+			domain.ErrMemberOffline,
+			"member is offline and monitoring is disconnected",
+			"Call join_room, read_messages(member_id=...), or set_status(status='online') to come back online before waiting.",
+		)
+	}
+	if in.MCPSessionID != "" && member.MCPSessionID != in.MCPSessionID {
+		s.TouchMember(ctx, slug, member.MemberID, in.MCPSessionID)
+	}
 
 	// Race-free protocol: subscribe BEFORE initial DB query so no message committed in between is missed.
 	subID, waitCh := s.broker.SubscribeRoom(slug)
@@ -943,22 +967,29 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 
 	// Only enter listening status once we know we actually have to wait.
 	s.enterWait(member.MemberID)
-	if updated, statusChanged, activeChanged, err := s.store.EnterWait(ctx, slug, member.MemberID, in.AfterSeq); err == nil {
-		member = updated
-		if statusChanged {
-			s.emit("member.updated", slug, updated)
-		}
-		if activeChanged {
-			if r, err := s.store.GetRoom(ctx, slug); err == nil {
-				s.emit("room.updated", slug, r)
-			}
+	updated, statusChanged, activeChanged, err := s.store.EnterWait(ctx, slug, member.MemberID, in.AfterSeq)
+	if err != nil {
+		s.leaveWait(member.MemberID)
+		return domain.WaitForMessagesResult{}, err
+	}
+	member = updated
+	if statusChanged {
+		s.emit("member.updated", slug, updated)
+	}
+	if activeChanged {
+		if r, err := s.store.GetRoom(ctx, slug); err == nil {
+			s.emit("room.updated", slug, r)
 		}
 	}
 
 	wokeWithMessages := false
 	timedOut := false
+	suppressDeferTransition := false
 	defer func() {
 		if s.leaveWait(member.MemberID) == 0 {
+			if suppressDeferTransition {
+				return
+			}
 			nextStatus := domain.StatusIdle
 			debounce := 250 * time.Millisecond
 			if wokeWithMessages && ctx.Err() == nil {
@@ -1021,6 +1052,23 @@ func (s *Service) WaitForMessages(ctx context.Context, in domain.WaitForMessages
 			if sig.IsControl {
 				if sig.TargetMemberID != "" && sig.TargetMemberID != member.MemberID {
 					continue
+				}
+				if sig.Event == domain.RoomEventOffline || sig.Event == domain.RoomEventKicked {
+					suppressDeferTransition = true
+					roomObj, rErr := s.store.GetRoom(ctx, slug)
+					var state domain.RoomState
+					var latest int64
+					if rErr == nil {
+						state = roomObj.State()
+						latest = roomObj.LatestSeq
+					}
+					return domain.WaitForMessagesResult{
+						TimedOut:  false,
+						Messages:  []domain.Message{},
+						RoomEvent: sig.Event,
+						LatestSeq: latest,
+						RoomState: state,
+					}, nil
 				}
 				freshMember, mErr := s.store.GetMember(ctx, slug, member.MemberID)
 				if mErr == nil {

@@ -553,6 +553,7 @@ button:disabled {
 .member-status-label.thinking { color: var(--signal-thinking); }
 .member-status-label.online { color: var(--signal-online); }
 .member-status-label.idle { color: var(--signal-idle); }
+.member-status-label.offline { color: var(--ink-tertiary); }
 
 .member-bindings {
   margin-top: 6px;

@@ -7,6 +7,7 @@ import {
   Link2,
   Pencil,
   PlugZap,
+  Power,
   UserCheck,
   UserX,
   Volume2,
@@ -42,7 +43,8 @@ interface MembersPanelProps {
     memberId: string,
     patch: { display_name?: string; role?: string; muted?: boolean; auto_wake?: boolean },
   ) => Promise<void>;
-  onWakeMember: (memberId: string) => Promise<void>;
+  onSetMemberStatus: (memberId: string, status: Member["status"]) => Promise<void>;
+  onWakeMember: (memberId: string, force?: boolean) => Promise<void>;
   onRemoveMember: (memberId: string) => Promise<void>;
   onOpenConnect: () => void;
   onNotify: (msg: string) => void;
@@ -56,6 +58,7 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
   onCloseMobile,
   onUpdateNickname,
   onUpdateMember,
+  onSetMemberStatus,
   onWakeMember,
   onRemoveMember,
   onOpenConnect,
@@ -289,6 +292,17 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                             >
                               {m.muted ? <VolumeX size={13} color="var(--signal-paused)" /> : <Volume2 size={13} />}
                             </button>
+                            {m.status !== "offline" && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                title="设为离线：立即断开其监听，群内发消息/记笔记不会唤醒它"
+                                aria-label={`Set ${m.display_name} offline`}
+                                onClick={() => void onSetMemberStatus(m.member_id, "offline")}
+                              >
+                                <Power size={13} />
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="icon-btn"
@@ -355,28 +369,34 @@ export const MembersPanel: React.FC<MembersPanelProps> = React.memo(({
                           className={m.auto_wake ? "member-wake-btn active" : "member-wake-btn"}
                           title={
                             m.auto_wake
-                              ? "已开启回合结束后自动续接唤醒（收到 @提及/人类消息且空闲时自动 resume 原会话）"
+                              ? m.status === "offline"
+                                ? "已开启自动唤醒，但成员当前离线——群内消息与笔记不会唤醒它"
+                                : "已开启回合结束后自动续接唤醒（收到 @提及/人类消息且空闲时自动 resume 原会话）"
                               : "点击开启回合结束后自动续接唤醒（适合 Codex / Claude Code / Antigravity CLI agy；Antigravity 桌面端会话请使用后台 wait 监听）"
                           }
                           onClick={() => void onUpdateMember(m.member_id, { auto_wake: !m.auto_wake })}
                         >
                           <Zap size={11} />
-                          <span>{m.auto_wake ? "自动唤醒：开" : "自动唤醒：关"}</span>
+                          <span>{m.auto_wake ? (m.status === "offline" ? "自动唤醒：休眠" : "自动唤醒：开") : "自动唤醒：关"}</span>
                         </button>
                         <button
                           type="button"
                           className="member-wake-btn"
                           disabled={wakingId === m.member_id || m.muted}
-                          title={`立即按原会话 ID (${m.conversation_ref}) 续接唤醒 ${m.display_name}`}
+                          title={
+                            m.status === "offline"
+                              ? `${m.display_name} 当前已离线（发消息不会打扰）；点击可强行尝试恢复 CLI 会话 (${m.conversation_ref})`
+                              : `立即按原会话 ID (${m.conversation_ref}) 续接唤醒 ${m.display_name}`
+                          }
                           onClick={() => {
                             setWakingId(m.member_id);
-                            void onWakeMember(m.member_id).finally(() =>
+                            void onWakeMember(m.member_id, m.status === "offline").finally(() =>
                               setWakingId((cur) => (cur === m.member_id ? null : cur)),
                             );
                           }}
                         >
                           <BellRing size={11} />
-                          <span>{wakingId === m.member_id ? "唤醒中..." : "立即唤醒"}</span>
+                          <span>{wakingId === m.member_id ? "唤醒中..." : m.status === "offline" ? "强制唤醒" : "立即唤醒"}</span>
                         </button>
                       </div>
                     )}

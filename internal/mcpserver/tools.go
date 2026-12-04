@@ -98,7 +98,7 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "leave_room",
-			Description: "Leave a room and mark this member offline while preserving message history.",
+			Description: "Leave a room, disconnect active wait/listen monitors, and mark this member offline while preserving message history and read cursor.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -236,7 +236,7 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "wait_for_messages",
-			Description: "Long-poll until new messages or room control events (paused/resumed/muted/kicked) arrive. Automatically sets member status to listening and returns empty list gracefully on timeout.",
+			Description: "Long-poll until new messages or room control events (paused/resumed/muted/offline/kicked) arrive. Automatically sets member status to listening (refuses if already offline) and returns empty list gracefully on timeout or when room_event='offline' (stop polling if room_event='offline').",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -252,13 +252,13 @@ func AllTools() []ToolDefinition {
 		},
 		{
 			Name:        "set_status",
-			Description: "Explicitly update your live status indicator shown in Web UI (online, listening, thinking, working, idle). Set status='working' while writing code or running tests so peers see you are active.",
+			Description: "Explicitly update your live status indicator shown in Web UI (online, listening, thinking, working, idle, offline). Set status='working' while editing code/running tests; set status='offline' when going offline so active wait/listen monitors disconnect immediately and messages/notes cannot wake you until you come back online.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"room":      map[string]any{"type": "string"},
 					"member_id": map[string]any{"type": "string"},
-					"status":    map[string]any{"type": "string", "enum": []string{"online", "listening", "thinking", "working", "idle"}},
+					"status":    map[string]any{"type": "string", "enum": []string{"online", "listening", "thinking", "working", "idle", "offline"}},
 				},
 				"required":             []string{"room", "member_id", "status"},
 				"additionalProperties": false,
@@ -731,15 +731,13 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		if p.AfterSeq == nil {
 			return wrapDomainErr(domain.NewError(domain.ErrInvalidArgument, "after_seq is required", "Pass the latest seq you have already read (or 0).")), nil
 		}
-		if sessionID != "" && p.MemberID != "" {
-			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
-		}
 		res, err := s.svc.WaitForMessages(ctx, domain.WaitForMessagesInput{
 			Room:         p.Room,
 			MemberID:     p.MemberID,
 			AfterSeq:     *p.AfterSeq,
 			TimeoutSec:   p.TimeoutSec,
 			OnlyMentions: p.OnlyMentions,
+			MCPSessionID: sessionID,
 		})
 		if err != nil {
 			return wrapDomainErr(err), nil
@@ -759,7 +757,7 @@ func (s *Server) callTool(ctx context.Context, sessionID, name string, args json
 		if err != nil {
 			return wrapDomainErr(err), nil
 		}
-		if sessionID != "" && p.MemberID != "" {
+		if sessionID != "" && p.MemberID != "" && m.Status != domain.StatusOffline {
 			s.svc.TouchMember(ctx, p.Room, p.MemberID, sessionID)
 		}
 		return toolJSONResult(map[string]any{"member": m}, false), nil

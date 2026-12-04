@@ -231,6 +231,18 @@ func (c *Client) WakeMember(ctx context.Context, in domain.WakeMemberInput) (dom
 	return res, nil
 }
 
+func (c *Client) SetStatus(ctx context.Context, slug, memberID string, status domain.MemberStatus) (domain.Member, error) {
+	var res struct {
+		Member domain.Member `json:"member"`
+	}
+	path := fmt.Sprintf("/api/v1/rooms/%s/members/%s/status", url.PathEscape(slug), url.PathEscape(memberID))
+	body := map[string]any{"status": status}
+	if err := c.doJSON(ctx, http.MethodPost, path, body, &res); err != nil {
+		return domain.Member{}, err
+	}
+	return res.Member, nil
+}
+
 type ReadRequest struct {
 	MemberID      string
 	AfterSeq      *int64

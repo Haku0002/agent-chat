@@ -674,8 +674,14 @@ func (s *Store) SetMemberStatus(ctx context.Context, slug, memberID string, stat
 		}
 
 		changed = prev != string(status)
-		if _, err := tx.ExecContext(ctx, `UPDATE members SET status = ?, last_seen_at = ? WHERE member_id = ?`, string(status), now, memberID); err != nil {
-			return err
+		if status == domain.StatusOffline {
+			if _, err := tx.ExecContext(ctx, `UPDATE members SET status = ?, mcp_session_id = '', last_seen_at = ? WHERE member_id = ?`, string(status), now, memberID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE members SET status = ?, last_seen_at = ? WHERE member_id = ?`, string(status), now, memberID); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}()
@@ -1002,6 +1008,13 @@ func (s *Store) EnterWait(ctx context.Context, slug, memberID string, afterSeq i
 		}
 		if removed == 1 {
 			return domain.NewError(domain.ErrMemberRemoved, "member has been removed from room", "")
+		}
+		if prevStatus == string(domain.StatusOffline) {
+			return domain.NewError(
+				domain.ErrMemberOffline,
+				"member is offline and monitoring is disconnected",
+				"Call join_room, read_messages(member_id=...), or set_status(status='online') to come back online before waiting.",
+			)
 		}
 
 		var latestSeq int64

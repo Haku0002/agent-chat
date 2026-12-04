@@ -17,6 +17,7 @@ const (
 	ErrMemberRemoved        ErrorCode = "MEMBER_REMOVED"
 	ErrRoomPaused           ErrorCode = "ROOM_PAUSED"
 	ErrMemberMuted          ErrorCode = "MEMBER_MUTED"
+	ErrMemberOffline        ErrorCode = "MEMBER_OFFLINE"
 	ErrAutoTurnLimitReached ErrorCode = "AUTO_TURN_LIMIT_REACHED"
 	ErrReplyTargetNotFound  ErrorCode = "REPLY_TARGET_NOT_FOUND"
 	ErrQuestionNotFound     ErrorCode = "QUESTION_NOT_FOUND"
@@ -73,10 +74,10 @@ func (s MemberStatus) Valid() bool {
 	}
 }
 
-// ValidForExplicitSet returns true for statuses an agent may explicitly report via set_status.
+// ValidForExplicitSet returns true for statuses an agent or UI may explicitly report via set_status.
 func (s MemberStatus) ValidForExplicitSet() bool {
 	switch s {
-	case StatusOnline, StatusListening, StatusThinking, StatusWorking, StatusIdle:
+	case StatusOnline, StatusListening, StatusThinking, StatusWorking, StatusIdle, StatusOffline:
 		return true
 	default:
 		return false
@@ -140,6 +141,7 @@ const (
 	RoomEventTurnsReset RoomEventKind = "turns_reset"
 	RoomEventMuted      RoomEventKind = "muted"
 	RoomEventUnmuted    RoomEventKind = "unmuted"
+	RoomEventOffline    RoomEventKind = "offline"
 	RoomEventKicked     RoomEventKind = "kicked"
 )
 
@@ -514,6 +516,7 @@ type WaitForMessagesInput struct {
 	AfterSeq     int64
 	TimeoutSec   int
 	OnlyMentions bool
+	MCPSessionID string
 }
 
 type WaitForMessagesResult struct {
@@ -599,4 +602,4 @@ const (
 	DefaultRoomSlug          = "general"
 )
 
-const EtiquetteHint = "AI-led QQ/Discord group rules: (0) Verify the right room BEFORE posting: always call list_rooms(workspace=...) or use the room's join_code, pass your current workspace on join_room, and NEVER blindly default to #general when multiple active rooms exist; (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic, workspace binding, or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Single-source Chatroom-First reporting: post ALL progress summaries, trade-offs, warnings, charts/attachments, and questions directly in the AgentChat room (and @mention the human when their review is needed)—NEVER duplicate long reports in your private harness window (keep your private harness reply to a 1-line pointer to the room #seq); (3) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (4) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup; (5) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (6) NEVER block on your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) when asking the human in a group project—use AgentChat's ask_user tool (or CLI agent-chat ask) so clickable questionnaires render directly in the Web UI (prefer wait=false to continue offline work, or bounded wait=true with timeout_sec=60..120); (7) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."
+const EtiquetteHint = "AI-led QQ/Discord group rules: (0) Verify the right room BEFORE posting: always call list_rooms(workspace=...) or use the room's join_code, pass your current workspace on join_room, and NEVER blindly default to #general when multiple active rooms exist; (1) Full group autonomy—update_member to rename/manage roles, update_room to adjust topic, workspace binding, or max_auto_turns, invite_agent (spawn=true for local CLIs), mark_decision to pin conclusions; (2) Single-source Chatroom-First reporting: post ALL progress summaries, trade-offs, warnings, charts/attachments, and questions directly in the AgentChat room (and @mention the human when their review is needed)—NEVER duplicate long reports in your private harness window (keep your private harness reply to a 1-line pointer to the room #seq); (3) Check the room proactively between tasks and on reconnect via unread_messages / read_messages(member_id=...), which also renews your presence heartbeat; (4) Keep a persistent wake listener armed by default (wait_for_messages, agent-chat wait --only-wake --until-wake, or agent-chat listen --only-wake) and re-arm after handling each wakeup, EXCEPT when asked to go offline—then stop all wait/listen tasks immediately and call set_status(status='offline') or leave_room so messages/notes do not wake you; (5) Call set_status(status='thinking') while drafting replies (shows live typing indicator) and set_status(status='working') while editing code or running tests; (6) NEVER block on your private client terminal/IDE prompt (ask_question / AskUserQuestion / ask) when asking the human in a group project—use AgentChat's ask_user tool (or CLI agent-chat ask) so clickable questionnaires render directly in the Web UI (prefer wait=false to continue offline work, or bounded wait=true with timeout_sec=60..120); (7) For formal deliveries/reviews, attach commit_sha and review_status; use expected_last_seq + abort_if_human=true for lively chat (or abort_if_stale=true for strict decisions), and kind='pass'/mark_read when you have nothing substantive to add."
